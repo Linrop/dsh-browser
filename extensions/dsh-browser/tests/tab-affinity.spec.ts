@@ -364,4 +364,26 @@ describe('ownership release notices', () => {
     expect(() => affinity.clearOwnedTabs()).not.toThrow()
     expect(affinity.ownsTab(9)).toBe(false)
   })
+
+  it('stops asking while the active tab belongs to the task\'s dedicated group', () => {
+    const affinity = new TabAffinityController()
+    affinity.observeActive({ ...tab(1), groupId: 7 })
+    affinity.bindInitial({ ...tab(1), groupId: 7 })
+    affinity.setGroupScope(7)
+    affinity.observeActive({ ...tab(2), groupId: 7 })
+    // Another member of the same dedicated group is inside the task: no handoff.
+    expect(affinity.snapshot().status).toBe('background')
+  })
+
+  it('asks again once the active tab leaves the dedicated group or a new task starts', () => {
+    const affinity = new TabAffinityController()
+    affinity.observeActive({ ...tab(1), groupId: 7 })
+    affinity.bindInitial({ ...tab(1), groupId: 7 })
+    affinity.setGroupScope(7)
+    affinity.observeActive({ ...tab(2), groupId: -1 })
+    expect(affinity.snapshot().status).toBe('handoff')
+    // A new task drops the scope, so the next switch asks again.
+    affinity.focusSession('other')
+    expect(affinity.groupScope()).toBeNull()
+  })
 })

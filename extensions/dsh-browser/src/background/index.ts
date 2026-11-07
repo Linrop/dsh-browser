@@ -1290,6 +1290,7 @@ function summarizeTab(tab: chrome.tabs.Tab): AffinityTab | null {
     windowId: tab.windowId,
     title: tab.title ?? '',
     url: tab.url ?? '',
+    ...(tab.groupId === undefined ? {} : { groupId: tab.groupId }),
   }
 }
 
@@ -1702,6 +1703,35 @@ async function refreshSessionSnapshot(sessionId: string): Promise<void> {
   }
 }
 
+/**
+ * Give the task a dedicated tab group the first time the model needs a page
+ * that is not already owned. A tab the user already grouped is adopted as-is:
+ * their groups are never moved, renamed, or split.
+ * @param sessionId - Session that owns the task.
+ * @param tabId - tab the task now needs.
+ */
+async function ensureGroupScope(sessionId: string, tabId: number): Promise<void> {
+  const groups = chrome.tabGroups as typeof chrome.tabGroups | undefined
+  if (groups === undefined) return
+  let tab: chrome.tabs.Tab
+  try {
+    tab = await chrome.tabs.get(tabId)
+  } catch {
+    return
+  }
+  // The user's own group is never touched; ownership already stops the prompt
+  // for this tab, so only the group scope is skipped here.
+  if (tab.groupId !== undefined && tab.groupId !== -1) return
+  const members = [...new Set([...tabAffinity.ownedTabIds(), tabId])]
+  try {
+    const groupId = await chrome.tabs.group({ tabIds: members })
+    await groups.update(groupId, { title: `DSH · ${sessionId.slice(0, 6)}` })
+    if (tabAffinity.setGroupScope(groupId)) broadcastTabAffinity()
+  } catch {
+    // Grouping is an optimization for fewer prompts; failing leaves the ask path.
+  }
+}
+
 async function resolveTabAffinityResponse(response: {
   revision: number
   decision: TabAffinityDecision
@@ -1720,6 +1750,7 @@ async function resolveTabAffinityResponse(response: {
     if (controlled !== null && sid !== undefined) {
       await pageSessionContexts.ready
       pageSessionContexts.bind(sid, { id: controlled.tabId, ...controlled })
+      await ensureGroupScope(sid, controlled.tabId)
     }
   }
   broadcastTabAffinity()

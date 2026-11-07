@@ -20,6 +20,8 @@ export interface AffinityTab {
   windowId: number
   title: string
   url: string
+  /** Chrome tab-group id, or -1 when the tab is ungrouped. */
+  groupId?: number
 }
 
 export type TabAffinityStatus = 'unbound' | 'following' | 'handoff' | 'background' | 'lost'
@@ -73,6 +75,12 @@ export class TabAffinityController {
   private hasBound = false
   private lost = false
   private revision = 0
+  /**
+   * Dedicated tab group that scopes the current task. While the active tab
+   * belongs to it, switching tabs is not a handoff: the model keeps operating
+   * its tab and the panel asks nothing.
+   */
+  private scopedGroupId: number | null = null
   private sessionTabs = new Map<string, AffinityTab>()
   private focusedSessionId: string | null = null
   private readonly ownedTabs = new Map<number, TabOwnershipOrigin>()
@@ -95,8 +103,31 @@ export class TabAffinityController {
     }
   }
 
+  /**
+   * Record the dedicated group that scopes this task.
+   * @param groupId - dedicated group id, or null to drop the scope.
+   * @returns whether the scope changed.
+   */
+  setGroupScope(groupId: number | null): boolean {
+    if (this.scopedGroupId === groupId) return false
+    this.scopedGroupId = groupId
+    this.revision += 1
+    return true
+  }
+
+  /** Tabs this connection owns, in insertion order. */
+  ownedTabIds(): number[] {
+    return [...this.ownedTabs.keys()]
+  }
+
+  /** Current dedicated-group scope, or null when the task has none. */
+  groupScope(): number | null {
+    return this.scopedGroupId
+  }
+
   /** Associate a session with its controlled tab. */
   bindSession(sessionId: string, tab: AffinityTab): void {
+    this.scopedGroupId = null
     this.sessionTabs.set(sessionId, { ...tab })
     this.claimTab(tab.tabId, 'bound')
   }
@@ -130,6 +161,7 @@ export class TabAffinityController {
 
   /** Focus or select a session to align the visible controlled tab in the panel. */
   focusSession(sessionId: string): boolean {
+    this.scopedGroupId = null
     const previousFocusedSessionId = this.focusedSessionId
     const previousControlled = this.controlled
     const previousKept = this.keptActiveTabId
@@ -197,6 +229,7 @@ export class TabAffinityController {
 
   /** Bind the first prompt/direct browser call to the then-active tab. */
   bindInitial(tab: AffinityTab, sessionId?: string): boolean {
+    this.scopedGroupId = null
     const sid = sessionId?.trim()
     if (sid !== undefined && sid !== '') {
       if (this.sessionTabs.has(sid)) return false
@@ -504,6 +537,9 @@ export class TabAffinityController {
   private status(): TabAffinityStatus {
     if (this.controlled === null) return this.lost ? 'lost' : 'unbound'
     if (this.active?.tabId === this.controlled.tabId) return 'following'
+    // A tab inside this task's dedicated group is already part of the task, so
+    // the user moving there is not a handoff decision.
+    if (this.scopedGroupId !== null && this.active?.groupId === this.scopedGroupId) return 'background'
     if (this.active !== null && !this.pinned && this.keptActiveTabId !== this.active.tabId) return 'handoff'
     return 'background'
   }
