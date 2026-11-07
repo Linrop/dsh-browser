@@ -73,12 +73,14 @@ export function LiveViewPanel({
   state,
   frame,
   onFocus,
+  onRetry,
 }: {
   copy: PanelCopy
   enabled: boolean
   state: LiveViewState
   frame: LiveViewFrame | null
   onFocus?: (tabId: number) => void
+  onRetry?: () => void
 }): React.JSX.Element | null {
   if (!enabled) return null
   const active = state
@@ -88,9 +90,13 @@ export function LiveViewPanel({
     && frame.tabId === active.tabId
     ? frame
     : null
-  const notice = active.status === 'unavailable' && active.code !== undefined
-    ? copy.app.liveView.unavailableWithReason(copy.app.liveView.reasons[active.code])
-    : copy.app.liveView.starting
+  // An attach failure carries who holds the debugger, which is the actionable
+  // part; the generic reason sentence would hide it.
+  const notice = active.status === 'unavailable' && active.code === 'attach-failed' && active.detail !== undefined
+    ? active.detail
+    : active.status === 'unavailable' && active.code !== undefined
+      ? copy.app.liveView.unavailableWithReason(copy.app.liveView.reasons[active.code])
+      : copy.app.liveView.starting
   return (
     <section className="live-view" aria-label={copy.app.liveView.title}>
       <div className="live-view-head">
@@ -116,7 +122,14 @@ export function LiveViewPanel({
             alt={copy.app.liveView.title}
           />
         )
-        : <p className="live-view-notice" title={active.detail}>{notice}</p>}
+        : (
+          <div className="live-view-notice-wrap">
+            <p className="live-view-notice" title={active.detail}>{notice}</p>
+            {active.status === 'unavailable' && onRetry !== undefined && (
+              <button type="button" className="live-view-retry" onClick={onRetry}>{copy.app.liveView.retry}</button>
+            )}
+          </div>
+        )}
     </section>
   )
 }

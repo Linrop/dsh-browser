@@ -240,6 +240,7 @@ export interface PanelCopy {
       unavailable: string
       unavailableWithReason: (reason: string) => string
       focusTab: string
+      retry: string
       reasons: Record<LiveViewUnavailableCode, string>
     }
     voice: {
@@ -524,6 +525,7 @@ const EN: PanelCopy = {
       unavailable: 'Live view unavailable',
       unavailableWithReason: (reason) => `Live view unavailable (${reason}).`,
       focusTab: 'Switch to this tab',
+      retry: 'Retry',
       reasons: {
         'no-controlled-tab': 'no controlled tab',
         'no-debugger': 'this browser build has no debugger API',
@@ -816,6 +818,7 @@ const ZH: PanelCopy = {
       unavailable: '实时画面不可用',
       unavailableWithReason: (reason) => `实时画面不可用（${reason}）。`,
       focusTab: '切到这个标签页',
+      retry: '重试',
       reasons: {
         'no-controlled-tab': '没有受控标签页',
         'no-debugger': '此浏览器不可用调试器',

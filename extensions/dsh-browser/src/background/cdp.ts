@@ -140,7 +140,12 @@ const userDeclinedTabs = new Set<number>()
  * running: the idle detach timer would otherwise end the stream after a quiet
  * minute.
  */
-const liveViewHolds = new Set<number>()
+/**
+ * Attachment hold count per tab. The automation and the live view each retain
+ * the one shared `chrome.debugger` session; the idle timer may detach only when
+ * every holder has released it.
+ */
+const attachmentHolds = new Map<number, number>()
 let listenersInstalled = false
 
 /** Detach a tab that has not needed the debugger for this long. */
@@ -208,7 +213,7 @@ function installDebuggerListeners(api: DebuggerApi): void {
       const selfInitiated = !sessions.has(tabId) && !pendingAttachments.has(tabId)
       sessions.delete(tabId)
       pendingAttachments.delete(tabId)
-      liveViewHolds.delete(tabId)
+      attachmentHolds.delete(tabId)
       clearIdleDetach(tabId)
       try {
         debuggerDetachSink?.(tabId, reason)
@@ -367,7 +372,7 @@ function clearIdleDetach(tabId: number): void {
 }
 
 function scheduleIdleDetach(tabId: number): void {
-  if (liveViewHolds.has(tabId)) return
+  if ((attachmentHolds.get(tabId) ?? 0) > 0) return
   clearIdleDetach(tabId)
   idleDetachTimers.set(tabId, setTimeout(() => {
     idleDetachTimers.delete(tabId)
@@ -389,7 +394,7 @@ export async function detachTab(tabId: number): Promise<void> {
   bumpAttachGeneration(tabId)
   // Chrome reverts the metrics with the session; the marker must go with it.
   viewportOverrides.delete(tabId)
-  liveViewHolds.delete(tabId)
+  attachmentHolds.delete(tabId)
   sessions.delete(tabId)
   pendingAttachments.delete(tabId)
   clearIdleDetach(tabId)
@@ -2505,8 +2510,29 @@ export async function startScreencast(tabId: number, options: ScreencastOptions)
     maxHeight: options.maxHeight,
     everyNthFrame: 1,
   })
-  liveViewHolds.add(tabId)
+  attachmentHolds.set(tabId, (attachmentHolds.get(tabId) ?? 0) + 1)
   clearIdleDetach(tabId)
+}
+
+/**
+ * Retain the shared attachment for a non-screencast consumer (for example an
+ * automation run that must outlive an idle timer).
+ * @param tabId - target tab.
+ */
+export function retainAttachment(tabId: number): void {
+  attachmentHolds.set(tabId, (attachmentHolds.get(tabId) ?? 0) + 1)
+  clearIdleDetach(tabId)
+}
+
+/**
+ * Release one retained hold and let the idle timer decide about detaching.
+ * @param tabId - target tab.
+ */
+export function releaseAttachment(tabId: number): void {
+  const holds = Math.max(0, (attachmentHolds.get(tabId) ?? 0) - 1)
+  if (holds === 0) attachmentHolds.delete(tabId)
+  else attachmentHolds.set(tabId, holds)
+  if (holds === 0) scheduleIdleDetach(tabId)
 }
 
 /**
@@ -2517,7 +2543,10 @@ export async function startScreencast(tabId: number, options: ScreencastOptions)
  * @param tabId - target tab.
  */
 export async function stopScreencast(tabId: number): Promise<void> {
-  const wasHeld = liveViewHolds.delete(tabId)
+  const holds = Math.max(0, (attachmentHolds.get(tabId) ?? 0) - 1)
+  if (holds === 0) attachmentHolds.delete(tabId)
+  else attachmentHolds.set(tabId, holds)
+  const wasHeld = holds === 0
   if (sessions.has(tabId)) {
     try {
       await send(tabId, 'Page.stopScreencast', {})

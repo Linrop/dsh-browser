@@ -1743,6 +1743,7 @@ const LIVE_VIEW_KEY = 'liveViewEnabled'
         state={liveState}
         frame={liveFrame}
         onFocus={(tabId) => { void api.focusTab(tabId).catch(() => {}) }}
+        onRetry={() => { toggleLiveView(false); toggleLiveView(true) }}
       />
       {recordingStatusText !== null && (
         <div className={`recording-strip${recording?.active === true ? ' active' : ''}`} role="status">

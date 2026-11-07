@@ -18,6 +18,10 @@ import {
   detachTab,
   dragPointer,
   ensureAttached,
+  releaseAttachment,
+  retainAttachment,
+  startScreencast,
+  stopScreencast,
   modifierMask,
   movePointer,
   evaluateInPage,
@@ -1162,4 +1166,36 @@ describe('console pattern budget', () => {
     expect(read.patternDegraded).toBeUndefined()
     forgetTab(id)
   })
+
+describe('shared attachment hold count', () => {
+  it('keeps the session while the live view streams after automation went idle', async () => {
+    vi.useFakeTimers()
+    const id = tabId()
+    await ensureAttached(id)
+    await startScreencast(id, { quality: 40, maxWidth: 1280, maxHeight: 800 })
+    // The automation's idle timer is cleared for a streaming tab.
+    await vi.advanceTimersByTimeAsync(IDLE_DETACH_MS)
+    expect(debuggerApi.detach).not.toHaveBeenCalled()
+    await stopScreencast(id)
+    await vi.advanceTimersByTimeAsync(IDLE_DETACH_MS)
+    expect(debuggerApi.detach).toHaveBeenCalled()
+    vi.useRealTimers()
+  })
+
+  it('reuses the same attachment when the live view started first and automation attaches later', async () => {
+    vi.useFakeTimers()
+    const id = tabId()
+    await startScreencast(id, { quality: 40, maxWidth: 1280, maxHeight: 800 })
+    await ensureAttached(id)
+    expect(debuggerApi.attach).toHaveBeenCalledTimes(1)
+    retainAttachment(id)
+    releaseAttachment(id)
+    await vi.advanceTimersByTimeAsync(IDLE_DETACH_MS)
+    expect(debuggerApi.detach).not.toHaveBeenCalled()
+    await stopScreencast(id)
+    await vi.advanceTimersByTimeAsync(IDLE_DETACH_MS)
+    expect(debuggerApi.detach).toHaveBeenCalled()
+    vi.useRealTimers()
+  })
+})
 })
