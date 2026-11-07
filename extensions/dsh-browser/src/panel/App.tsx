@@ -14,7 +14,7 @@ import type { BridgeState } from '../background/bridge.ts'
 import type { AffinityTab, TabAffinityDecision, TabAffinityState } from '../background/tab-affinity.ts'
 import type { RecordingStatus } from '../content/recorder.ts'
 import { connectPanel, type PanelApi, type PanelSettings } from './api.ts'
-import { currentWindowId, readStoredValue } from './extension-context.ts'
+import { currentWindowId, readStoredValue, writeStoredValue } from './extension-context.ts'
 import { renderMarkdown } from './markdown.ts'
 import whaleUrl from '../../assets/icons/deepseek-256.png'
 import type { ApprovalDecision, ApprovalRequest } from '../security/approval.ts'
@@ -711,6 +711,18 @@ export function App(): React.JSX.Element {
   }
 
   // Settings: seed from storage; the panel only reads them (no editor).
+  /** `chrome.storage.local` key remembering the live-view switch. */
+const LIVE_VIEW_KEY = 'liveViewEnabled'
+
+// The live view is a manual switch, and the panel reopens where the user left
+  // it: the last choice is restored once per panel, not per tab change.
+  useEffect(() => {
+    void readStoredValue<boolean>(LIVE_VIEW_KEY).then((stored) => {
+      if (stored === true) toggleLiveView(true)
+    })
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- mount only
+  }, [])
+
   useEffect(() => {
     void readStoredValue<Partial<PanelSettings>>('dshSettings').then((raw) => {
       setSettings({
@@ -1646,6 +1658,7 @@ export function App(): React.JSX.Element {
 
   function toggleLiveView(enabled: boolean): void {
     setLiveEnabled(enabled)
+    writeStoredValue(LIVE_VIEW_KEY, enabled)
     if (!enabled) setLiveFrame(null)
     void api.setLiveView(enabled).catch((cause: unknown) => {
       setError(cause instanceof Error ? cause.message : String(cause))
