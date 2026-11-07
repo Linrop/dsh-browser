@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
+  attachmentRequest,
   attachmentResponseDataUrl,
   ImageInputError,
   imageRefsFromBlocks,
@@ -131,6 +132,14 @@ describe('durable attachment rendering', () => {
       { type: 'image', attachment },
       { type: 'image', attachment: { ...attachment, mediaType: 'image/svg+xml' } },
     ])).toEqual([attachment])
+  })
+
+  it('sends the full durable reference, which is the field the Host reads', () => {
+    // Only `attachmentId` leaves `request.attachment` undefined on the Host, so
+    // every preview failed while the model still received the image.
+    const request = attachmentRequest('sid-1', attachment)
+    expect(request.sessionId).toBe('sid-1')
+    expect(request.attachment).toEqual(attachment)
   })
 
   it('builds a data URL only for a matching, valid session.attachment response', () => {

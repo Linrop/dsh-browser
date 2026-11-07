@@ -243,6 +243,23 @@ export function promptContent(text: string, images: readonly DraftImage[]): Prom
   return content
 }
 
+/**
+ * Build the `session.attachment` request body the Host expects.
+ *
+ * The Host reads `request.attachment` (the full durable reference) and verifies
+ * id, media type, byte length, and dimensions; an `attachmentId` alone leaves
+ * that field undefined and the read fails for every image.
+ * @param sessionId - Session that scopes the gateway permission check.
+ * @param attachment - the durable reference carried by the transcript row.
+ * @returns the exact request payload for the attachment RPC.
+ */
+export function attachmentRequest(
+  sessionId: string,
+  attachment: ImageAttachmentRef,
+): { sessionId: string; attachment: ImageAttachmentRef } {
+  return { sessionId, attachment: { ...attachment } }
+}
+
 /** Validate a `session.attachment` response before putting it in an img src. */
 export function attachmentResponseDataUrl(value: unknown, expected: ImageAttachmentRef): string | null {
   if (!isRecord(value) || typeof value.data !== 'string' || !/^[A-Za-z0-9+/]*={0,2}$/.test(value.data)) return null

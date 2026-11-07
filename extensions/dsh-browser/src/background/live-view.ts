@@ -241,18 +241,8 @@ export class LiveViewController {
       this.publish({ status: 'unavailable', code: 'own-page', tabId })
       return
     }
-    let active = false
-    try {
-      active = await this.deps.isTabActive(tabId)
-    } catch {
-      active = false
-    }
-    if (generation !== this.generation) return
-    if (!active) {
-      await this.stopStream()
-      this.publish({ status: 'unavailable', code: 'tab-not-active', tabId })
-      return
-    }
+    // A background target is the normal case: the user reads the panel while the
+    // model works elsewhere. Only attachment, ownership, and discard decide.
     if (this.runningTabId === tabId) {
       this.publish({ status: 'streaming', tabId })
       return

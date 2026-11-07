@@ -1,6 +1,6 @@
 import { memo, useEffect, useMemo, useState } from 'react'
 import type { PanelApi } from './api.ts'
-import { attachmentResponseDataUrl, type ImageAttachmentRef } from './attachments.ts'
+import { attachmentRequest, attachmentResponseDataUrl, type ImageAttachmentRef } from './attachments.ts'
 import type { PanelCopy } from './strings.ts'
 
 function imageFit(attachment: ImageAttachmentRef): { width: number; height: number; objectPosition: string } {
@@ -39,10 +39,7 @@ const MessageImage = memo(function MessageImage({
     let current = true
     setSrc(null)
     setFailed(false)
-    void api.rpc('session.attachment', {
-      sessionId,
-      attachmentId: attachment.attachmentId,
-    }).then((value) => {
+    void api.rpc('session.attachment', attachmentRequest(sessionId, attachment)).then((value) => {
       if (!current) return
       const url = attachmentResponseDataUrl(value, attachment)
       if (url === null) setFailed(true)

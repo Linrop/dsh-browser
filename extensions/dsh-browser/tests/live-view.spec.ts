@@ -107,12 +107,12 @@ describe('live view lifecycle', () => {
     expect(h.states.at(-1)).toMatchObject({ status: 'unavailable', code: 'own-page', tabId: 7 })
   })
 
-  it('reports a background tab as unavailable instead of pretending to stream', async () => {
+  it('streams a background tab, because the panel is where the user is looking', async () => {
     const h = harness({ isTabActive: async () => false })
     await h.controller.setWatching(true)
     await h.controller.setTarget(7)
-    expect(h.start).not.toHaveBeenCalled()
-    expect(h.states.at(-1)).toEqual({ status: 'unavailable', code: 'tab-not-active', tabId: 7 })
+    expect(h.start).toHaveBeenCalledWith(7, expect.objectContaining({ quality: expect.any(Number) }))
+    expect(h.states.at(-1)).toMatchObject({ status: 'streaming', tabId: 7 })
   })
 
   it('reports a missing controlled tab without starting', async () => {
