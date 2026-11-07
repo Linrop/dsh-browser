@@ -26,6 +26,7 @@ export type LiveViewUnavailableCode =
   | 'no-controlled-tab'
   | 'no-debugger'
   | 'tab-not-active'
+  | 'tab-discarded'
   | 'own-page'
   | 'attach-failed'
   | 'debugger-detached'
@@ -62,6 +63,8 @@ export interface LiveViewDeps {
   isOwnPage(tabId: number): Promise<boolean>
   /** Whether the tab is the visible tab of its window. */
   isTabActive(tabId: number): Promise<boolean>
+  /** Whether Chrome discarded the tab (frozen, reload required to render). */
+  isTabDiscarded(tabId: number): Promise<boolean>
   /** Start the JPEG screencast and keep the debugger attached. */
   startScreencast(tabId: number, options: { quality: number; maxWidth: number; maxHeight: number }): Promise<void>
   /** Stop the screencast and reset the detach timer. */
@@ -243,6 +246,18 @@ export class LiveViewController {
     }
     // A background target is the normal case: the user reads the panel while the
     // model works elsewhere. Only attachment, ownership, and discard decide.
+    let discarded = false
+    try {
+      discarded = await this.deps.isTabDiscarded(tabId)
+    } catch {
+      discarded = false
+    }
+    if (generation !== this.generation) return
+    if (discarded) {
+      await this.stopStream()
+      this.publish({ status: 'unavailable', code: 'tab-discarded', tabId })
+      return
+    }
     if (this.runningTabId === tabId) {
       this.publish({ status: 'streaming', tabId })
       return

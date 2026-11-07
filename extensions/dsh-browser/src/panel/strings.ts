@@ -239,6 +239,7 @@ export interface PanelCopy {
       starting: string
       unavailable: string
       unavailableWithReason: (reason: string) => string
+      focusTab: string
       reasons: Record<LiveViewUnavailableCode, string>
     }
     voice: {
@@ -522,10 +523,12 @@ const EN: PanelCopy = {
       starting: 'Starting the live view…',
       unavailable: 'Live view unavailable',
       unavailableWithReason: (reason) => `Live view unavailable (${reason}).`,
+      focusTab: 'Switch to this tab',
       reasons: {
         'no-controlled-tab': 'no controlled tab',
         'no-debugger': 'this browser build has no debugger API',
         'tab-not-active': 'the controlled tab is in the background',
+        'tab-discarded': 'the controlled tab was discarded to save memory',
         'own-page': 'this is the panel\'s own page, not the page being operated',
         'attach-failed': 'the debugger could not attach',
         'debugger-detached': 'the browser detached the debugger',
@@ -812,10 +815,12 @@ const ZH: PanelCopy = {
       starting: '正在启动实时画面…',
       unavailable: '实时画面不可用',
       unavailableWithReason: (reason) => `实时画面不可用（${reason}）。`,
+      focusTab: '切到这个标签页',
       reasons: {
         'no-controlled-tab': '没有受控标签页',
         'no-debugger': '此浏览器不可用调试器',
         'tab-not-active': '受控标签页在后台',
+        'tab-discarded': '受控标签页已被休眠以节省内存',
         'own-page': '这是面板自己的页面，不是被操作的那个页面',
         'attach-failed': '调试器无法附加',
         'debugger-detached': '浏览器已断开调试器',

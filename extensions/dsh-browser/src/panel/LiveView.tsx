@@ -72,11 +72,13 @@ export function LiveViewPanel({
   enabled,
   state,
   frame,
+  onFocus,
 }: {
   copy: PanelCopy
   enabled: boolean
   state: LiveViewState
   frame: LiveViewFrame | null
+  onFocus?: (tabId: number) => void
 }): React.JSX.Element | null {
   if (!enabled) return null
   const active = state
@@ -93,6 +95,11 @@ export function LiveViewPanel({
     <section className="live-view" aria-label={copy.app.liveView.title}>
       <div className="live-view-head">
         <strong>{copy.app.liveView.title}</strong>
+        {active.tabId !== undefined && onFocus !== undefined && (
+          <button type="button" className="live-view-focus" onClick={() => { onFocus(active.tabId as number) }}>
+            {copy.app.liveView.focusTab}
+          </button>
+        )}
         <span className="live-view-status">{active.status === 'streaming'
           ? copy.app.liveView.title
           : active.status === 'unavailable'

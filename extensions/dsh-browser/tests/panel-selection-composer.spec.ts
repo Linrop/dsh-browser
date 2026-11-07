@@ -62,6 +62,7 @@ describe('attaching a page selection in the composer', () => {
       resolveTabAffinity: vi.fn(async () => {}),
       rebindTabAffinity: vi.fn(async () => {}),
       clearSelection: vi.fn(async () => {}),
+      focusTab: vi.fn(),
       registerWindow: vi.fn(async () => {}),
       setActiveSession: vi.fn(async () => {}),
       updateSettings: vi.fn(async () => {}),

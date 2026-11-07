@@ -733,6 +733,14 @@ const liveView = new LiveViewController({
       return false
     }
   },
+  isTabDiscarded: async (tabId: number): Promise<boolean> => {
+    try {
+      const tab = await chrome.tabs.get(tabId)
+      return tab.discarded === true
+    } catch {
+      return false
+    }
+  },
   startScreencast: (tabId, options) => startScreencast(tabId, options),
   stopScreencast: (tabId) => stopScreencast(tabId),
   ackFrame: (tabId, sessionId) => ackScreencastFrame(tabId, sessionId),
@@ -2293,6 +2301,22 @@ chrome.runtime.onConnect.addListener((port) => {
             } catch { /* port closed */ }
           }
         })
+        break
+      }
+      case 'tab.activate': {
+        const request = message as { tabId?: unknown }
+        if (typeof request.tabId !== 'number') break
+        const tabId = request.tabId
+        void (async () => {
+          try {
+            const tab = await chrome.tabs.update(tabId, { active: true })
+            if (tab !== undefined && tab.windowId !== undefined) {
+              await chrome.windows.update(tab.windowId, { focused: true })
+            }
+          } catch {
+            // A closed tab needs no report; the panel's state already shows it.
+          }
+        })()
         break
       }
       case 'panel.window': {

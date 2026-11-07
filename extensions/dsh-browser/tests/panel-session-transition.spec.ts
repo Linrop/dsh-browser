@@ -65,6 +65,7 @@ describe('panel session transitions', () => {
       resolveTabAffinity: vi.fn(async () => {}),
       rebindTabAffinity: vi.fn(async () => {}),
       clearSelection: vi.fn(async () => {}),
+      focusTab: vi.fn(),
       registerWindow: vi.fn(async () => {}),
       setActiveSession: vi.fn()
         .mockResolvedValueOnce(undefined)

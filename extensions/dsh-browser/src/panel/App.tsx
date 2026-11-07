@@ -1724,7 +1724,13 @@ export function App(): React.JSX.Element {
         </div>
       </header>
       <TabAffinityBanner state={tabAffinity} copy={copy} onDecision={decideTabAffinity} />
-      <LiveViewPanel copy={copy} enabled={liveEnabled} state={liveState} frame={liveFrame} />
+      <LiveViewPanel
+        copy={copy}
+        enabled={liveEnabled}
+        state={liveState}
+        frame={liveFrame}
+        onFocus={(tabId) => { void api.focusTab(tabId).catch(() => {}) }}
+      />
       {recordingStatusText !== null && (
         <div className={`recording-strip${recording?.active === true ? ' active' : ''}`} role="status">
           <span className="recording-dot" aria-hidden="true" />

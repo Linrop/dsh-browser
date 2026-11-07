@@ -156,6 +156,8 @@ export interface PanelApi {
   rebindTabAffinity(): Promise<void>
   /** Clear all selection state, or only the exact selection supplied. */
   clearSelection(selection?: PageSelection): Promise<void>
+  /** Bring the streaming tab to the front so the user can take over. */
+  focusTab(tabId: number): Promise<void>
   /** Scope this panel's selections to its own browser window. */
   registerWindow(windowId: number): Promise<void>
   setActiveSession(sessionId: string, isNew?: boolean): Promise<void>
@@ -507,6 +509,9 @@ export function connectPanel(): PanelApi {
     },
     clearSelection(selection) {
       return send({ type: 'selection.clear', ...(selection === undefined ? {} : { selection }) })
+    },
+    focusTab(tabId) {
+      return send({ type: 'tab.activate', tabId })
     },
     registerWindow(windowId) {
       return send({ type: 'panel.window', windowId })

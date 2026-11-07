@@ -31,6 +31,7 @@ function harness(overrides: Partial<LiveViewDeps> = {}): {
     isDebuggerAvailable: () => true,
     isOwnPage: async () => false,
     isTabActive: async () => true,
+    isTabDiscarded: async () => false,
     startScreencast: start,
     stopScreencast: stop,
     ackFrame: ack,
