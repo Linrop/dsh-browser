@@ -111,6 +111,7 @@ interface DebuggerApi {
   attach(target: { tabId: number }, requiredVersion: string): Promise<void>
   detach(target: { tabId: number }): Promise<void>
   sendCommand(target: { tabId: number }, method: string, params?: object): Promise<object>
+  getTargets?(): Promise<{ tabId?: number; attached?: boolean; extensionId?: string }[]>
   onDetach: chrome.events.Event<(source: { tabId?: number }, reason: string) => void>
   onEvent: chrome.events.Event<(source: { tabId?: number }, method: string, params?: object) => void>
 }
@@ -235,12 +236,49 @@ function installDebuggerListeners(api: DebuggerApi): void {
   })
 }
 
-function attachFailure(error: unknown): DebuggerUnavailableError {
+/** Who holds the debugger for one tab, as far as Chrome will report it. */
+export type DebuggerHolder =
+  | { kind: 'this-extension' }
+  | { kind: 'other-extension'; extensionId: string }
+  | { kind: 'devtools' }
+  | { kind: 'unknown' }
+
+/**
+ * Classify the debugger holder of a tab from `chrome.debugger.getTargets()`.
+ *
+ * Chrome reports `attached` and, for extension-owned targets, the owning
+ * `extensionId`; a target held by DevTools has no extension id, so the two
+ * cases are distinguishable without guessing.
+ * @param tabId - target tab.
+ * @param targets - the browser's debug targets.
+ * @param selfId - this extension's runtime id.
+ * @returns the classified holder.
+ */
+export function debuggerHolder(
+  tabId: number,
+  targets: readonly { tabId?: number; attached?: boolean; extensionId?: string }[],
+  selfId: string | undefined,
+): DebuggerHolder {
+  const target = targets.find(entry => entry.tabId === tabId)
+  if (target === undefined || target.attached !== true) return { kind: 'unknown' }
+  if (selfId !== undefined && target.extensionId === selfId) return { kind: 'this-extension' }
+  if (target.extensionId !== undefined && target.extensionId !== '') {
+    return { kind: 'other-extension', extensionId: target.extensionId }
+  }
+  return { kind: 'devtools' }
+}
+
+function attachFailure(error: unknown, holder: DebuggerHolder = { kind: 'unknown' }): DebuggerUnavailableError {
   const detail = error instanceof Error ? error.message : String(error)
   if (/already attached|another debugger/i.test(detail)) {
-    return new DebuggerUnavailableError(
-      `The browser debugger is already attached to this tab, usually because DevTools is open on it. Close DevTools and retry, or use a workspace where another extension is not debugging this tab. (${detail})`,
-    )
+    const who = holder.kind === 'other-extension'
+      ? `Extension ${holder.extensionId} is debugging this tab. Stop it controlling this page (or disable it), then press Retry.`
+      : holder.kind === 'devtools'
+        ? 'DevTools is open on this tab. Close DevTools, then press Retry.'
+        : holder.kind === 'this-extension'
+          ? 'This extension already holds the debugger for this tab but the attachment is unusable. Press Retry.'
+          : 'Another debugger client holds this tab. Close DevTools or the other extension on this page, then press Retry.'
+    return new DebuggerUnavailableError(`${who} (${detail})`)
   }
   if (/not supported|permission|denied|not allowed|cannot attach/i.test(detail)) {
     return new DebuggerUnavailableError(
@@ -288,7 +326,8 @@ export async function ensureAttached(tabId: number): Promise<void> {
   try {
     session = await pending
   } catch (error: unknown) {
-    throw attachFailure(error)
+    const targets = await api.getTargets?.().catch(() => []) ?? []
+    throw attachFailure(error, debuggerHolder(tabId, targets, chrome.runtime?.id))
   } finally {
     if (pendingAttachments.get(tabId) === pending) pendingAttachments.delete(tabId)
   }
