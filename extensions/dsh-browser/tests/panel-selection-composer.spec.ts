@@ -91,7 +91,7 @@ describe('attaching a page selection in the composer', () => {
       onStatus?.('connected', null)
       onResumeHint?.(null)
     })
-    await vi.waitFor(() => { expect(rpc).toHaveBeenCalledWith('session.create', {}) })
+    await vi.waitFor(() => { expect(rpc).toHaveBeenCalledWith('session.create', { agentPreset: 'ptc' }) })
   }
 
   it('shows the captured quote and sends it with the typed message', async () => {

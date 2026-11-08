@@ -711,7 +711,10 @@ export function App(): React.JSX.Element {
   }
 
   // Settings: seed from storage; the panel only reads them (no editor).
-  /** `chrome.storage.local` key remembering the live-view switch. */
+  /** Preset a sidebar conversation starts in; PTC runs tools in a Python process. */
+const DEFAULT_AGENT_PRESET = 'ptc'
+
+/** `chrome.storage.local` key remembering the live-view switch. */
 const LIVE_VIEW_KEY = 'liveViewEnabled'
 
 // The live view is a manual switch, and the panel reopens where the user left
@@ -1134,7 +1137,9 @@ const LIVE_VIEW_KEY = 'liveViewEnabled'
   }
 
   async function createSession(transition: number): Promise<void> {
-    const created = await api.rpc<{ sessionId: string }>('session.create', {})
+    const created = await api.rpc<{ sessionId: string }>('session.create', {
+      agentPreset: DEFAULT_AGENT_PRESET,
+    })
     if (sessionTransitionRef.current !== transition) return
     sessionRef.current = created.sessionId
     await api.setActiveSession(created.sessionId, true)

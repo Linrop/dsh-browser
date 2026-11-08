@@ -93,7 +93,7 @@ describe('composer slash commands', () => {
       onStatus?.('connected', null)
       onResumeHint?.(null)
     })
-    await vi.waitFor(() => { expect(rpc).toHaveBeenCalledWith('session.create', {}) })
+    await vi.waitFor(() => { expect(rpc).toHaveBeenCalledWith('session.create', { agentPreset: 'ptc' }) })
   }
 
   async function type(value: string): Promise<void> {
