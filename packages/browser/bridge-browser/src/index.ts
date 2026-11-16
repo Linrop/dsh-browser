@@ -28,6 +28,7 @@ import type {} from '@deepseek-ai/dsh-session-persistence'
 import type { WebRoute, WebUpgradeRoute } from '@deepseek-ai/dsh-host-webserver'
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
 import { BridgeServer } from './server.ts'
+import { admitLocalExtension, type AnonymousRoute } from './host-admission.ts'
 import { BrowserContextInjector } from './browser-context.ts'
 import { registerBrowserTools } from './tools.ts'
 import {
@@ -332,10 +333,15 @@ function mountBridge(
     purgeSession,
   })
 
-  const route: WebUpgradeRoute = {
+  // dsh >= 0.2.2-rc.2 requires host authentication on every route unless it
+  // declares `auth: 'anonymous'`. The bridge authenticates on its own
+  // (extension Origin on loopback, bearer token otherwise), so both routes opt out.
+  const route: WebUpgradeRoute & AnonymousRoute = {
     path: BRIDGE_PATH,
+    auth: 'anonymous',
     handler: (req, socket, head) => { server.handleUpgrade(req, socket, head) },
   }
+  ctx.effect(() => admitLocalExtension(ctx, [BRIDGE_PATH, BRIDGE_CONFIG_PATH]), 'bridge-browser: local extension admission')
   ctx.effect(() => ctx.webServer.registerUpgrade(route), 'bridge-browser: /ext/bridge upgrade route')
   // 异步 disposer：HMR/卸载时先等桥完全关闭（socket/泵/acceptor 静默）再继续。
   ctx.effect(() => () => server.close(), 'bridge-browser: bridge server')
@@ -344,9 +350,10 @@ function mountBridge(
   // bridge WebSocket URL without any manual configuration. The URL carries no
   // secret (loopback connections skip the token); non-loopback deployments
   // keep requiring the token on the WS itself.
-  const configRoute: WebRoute = {
+  const configRoute: WebRoute & AnonymousRoute = {
     kind: 'exact',
     path: BRIDGE_CONFIG_PATH,
+    auth: 'anonymous',
     handler: (_req, res) => {
       res.writeHead(200, { 'content-type': 'application/json' })
       res.end(JSON.stringify({ wsUrl: `ws://127.0.0.1:${ctx.webServer.port}${BRIDGE_PATH}` }))
