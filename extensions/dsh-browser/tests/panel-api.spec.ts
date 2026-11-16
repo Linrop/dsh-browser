@@ -97,7 +97,7 @@ describe('panel protocol', () => {
     })
   })
 
-  it('delivers tab-affinity state and sends revision-bound handoff choices', () => {
+  it('delivers tab-affinity state and settles a follow decision on its acknowledgement', async () => {
     let receive: ((message: unknown) => void) | undefined
     const postMessage = vi.fn()
     const port = {
@@ -106,27 +106,40 @@ describe('panel protocol', () => {
       onDisconnect: { addListener: vi.fn() },
     }
     vi.stubGlobal('chrome', { runtime: { connect: vi.fn(() => port) } })
+    const ids = ['12345678-1234-4234-8234-123456789ab0', '12345678-1234-4234-8234-123456789ab1'] as const
+    vi.spyOn(crypto, 'randomUUID').mockReturnValueOnce(ids[0]).mockReturnValueOnce(ids[1])
     const api = connectPanel()
     const listener = vi.fn()
     api.onTabAffinity(listener)
     const state: TabAffinityState = {
       revision: 4,
-      status: 'handoff',
+      status: 'background',
       controlled: { tabId: 1, windowId: 2, title: 'Original', url: 'https://original.example/' },
       active: { tabId: 3, windowId: 2, title: 'Current', url: 'https://current.example/' },
-      pinned: false,
     }
 
     receive?.({ type: 'tab-affinity', state })
-    api.resolveTabAffinity(state.revision, 'follow', 'session-1')
-
     expect(listener).toHaveBeenCalledWith(state)
+
+    const accepted = api.followActiveTab(state.revision, 'session-1')
     expect(postMessage).toHaveBeenCalledWith({
       type: 'tab-affinity.response',
+      id: ids[0],
       revision: 4,
       decision: 'follow',
       sessionId: 'session-1',
     })
+    receive?.({ type: 'tab-affinity.response.result', id: ids[0], ok: true })
+    await expect(accepted).resolves.toBeUndefined()
+
+    const refused = api.followActiveTab(state.revision, 'session-1')
+    receive?.({
+      type: 'tab-affinity.response.result',
+      id: ids[1],
+      ok: false,
+      error: { code: 'not-followable', message: 'cannot work on this page' },
+    })
+    await expect(refused).rejects.toThrow('cannot work on this page')
   })
 
   it('waits for a correlated acknowledgement before completing a tab rebind', async () => {
@@ -142,12 +155,14 @@ describe('panel protocol', () => {
     vi.spyOn(crypto, 'randomUUID').mockReturnValue('12345678-1234-4234-8234-123456789abe')
     const api = connectPanel()
 
-    const pending = api.rebindTabAffinity()
+    const pending = api.rebindTabAffinity(7, 'session-1')
     const settled = vi.fn()
     void pending.then(() => { settled('resolved') }, () => { settled('rejected') })
     expect(postMessage).toHaveBeenCalledWith({
       type: 'tab-affinity.rebind',
       id: '12345678-1234-4234-8234-123456789abe',
+      tabId: 7,
+      sessionId: 'session-1',
     })
     await vi.advanceTimersByTimeAsync(20_000)
     expect(settled).not.toHaveBeenCalled()
@@ -171,7 +186,7 @@ describe('panel protocol', () => {
     vi.spyOn(crypto, 'randomUUID').mockReturnValue('12345678-1234-4234-8234-123456789abf')
     const api = connectPanel()
 
-    const pending = api.rebindTabAffinity()
+    const pending = api.rebindTabAffinity(7, 'session-1')
     receive?.({
       type: 'tab-affinity.rebind.result',
       id: '12345678-1234-4234-8234-123456789abf',

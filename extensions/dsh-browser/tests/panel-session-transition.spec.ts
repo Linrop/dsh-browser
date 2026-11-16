@@ -62,7 +62,7 @@ describe('panel session transitions', () => {
       onSelection: vi.fn(() => unsubscribe),
       onSessionResumeHint: vi.fn((callback) => { onResumeHint = callback; return unsubscribe }),
       respondToApproval: vi.fn(async () => {}),
-      resolveTabAffinity: vi.fn(async () => {}),
+      followActiveTab: vi.fn(async () => {}),
       rebindTabAffinity: vi.fn(async () => {}),
       clearSelection: vi.fn(async () => {}),
       focusTab: vi.fn(),

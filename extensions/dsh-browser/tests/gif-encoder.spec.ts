@@ -1,9 +1,11 @@
 // @vitest-environment jsdom
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   delayCentiseconds,
   encodeGif,
+  fitFrameIndices,
   GIF_PALETTE,
+  GIF_WHITE_INDEX,
   quantizeFrame,
   type GifFrameInput,
 } from '../src/offscreen/gif-encoder.ts'
@@ -265,5 +267,98 @@ describe('palette quantization', () => {
 
   it('rejects a buffer that does not hold the declared pixels', () => {
     expect(() => quantizeFrame(new Uint8Array(3), 2, 2)).toThrow(/RGBA buffer/)
+  })
+})
+
+describe('frame size normalization', () => {
+  it('returns the same indices when the size already matches', () => {
+    const indices = Uint8Array.of(1, 2, 3, 4)
+    expect(fitFrameIndices(indices, 2, 2, 2, 2)).toBe(indices)
+  })
+
+  it('crops a larger frame from the top-left corner', () => {
+    const indices = Uint8Array.of(
+      1, 2, 3,
+      4, 5, 6,
+      7, 8, 9,
+    )
+    expect(Array.from(fitFrameIndices(indices, 3, 3, 2, 2))).toEqual([1, 2, 4, 5])
+  })
+
+  it('pads a smaller frame with white and keeps its pixels in place', () => {
+    expect(GIF_PALETTE[GIF_WHITE_INDEX]).toEqual([255, 255, 255])
+    const indices = Uint8Array.of(1, 2, 3, 4)
+    expect(Array.from(fitFrameIndices(indices, 2, 2, 3, 3))).toEqual([
+      1, 2, GIF_WHITE_INDEX,
+      3, 4, GIF_WHITE_INDEX,
+      GIF_WHITE_INDEX, GIF_WHITE_INDEX, GIF_WHITE_INDEX,
+    ])
+  })
+
+  it('crops one axis while padding the other', () => {
+    const indices = Uint8Array.of(1, 2, 3, 4, 5, 6)
+    expect(Array.from(fitFrameIndices(indices, 3, 2, 2, 3, 0))).toEqual([1, 2, 4, 5, 0, 0])
+  })
+
+  it('rejects indices that do not match the declared source size', () => {
+    expect(() => fitFrameIndices(new Uint8Array(3), 2, 2, 2, 2)).toThrow(/indices/)
+    expect(() => fitFrameIndices(new Uint8Array(4), 2, 2, 0, 2)).toThrow(/Invalid frame size/)
+  })
+})
+
+describe('recording worker', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    vi.resetModules()
+  })
+
+  /**
+   * Stub the decode pipeline: the base64 payload is `<width>x<height>` and
+   * every decoded pixel is opaque black.
+   */
+  function stubDecoder(): void {
+    vi.stubGlobal('createImageBitmap', async (blob: Blob) => {
+      // jsdom's Blob has no text(); FileReader reads it instead.
+      const text = await new Promise<string>((resolve) => {
+        const reader = new FileReader()
+        reader.onload = () => { resolve(String(reader.result)) }
+        reader.readAsText(blob)
+      })
+      const [width, height] = text.split('x').map(Number)
+      return { width, height, close: () => {} }
+    })
+    vi.stubGlobal('OffscreenCanvas', class {
+      constructor(readonly width: number, readonly height: number) {}
+      getContext() {
+        return {
+          drawImage: () => {},
+          getImageData: (_x: number, _y: number, width: number, height: number) => {
+            const data = new Uint8ClampedArray(width * height * 4)
+            for (let offset = 3; offset < data.length; offset += 4) data[offset] = 255
+            return { data }
+          },
+        }
+      }
+    })
+  }
+
+  it('exports frames captured at different viewport sizes at the first frame size', async () => {
+    stubDecoder()
+    const { encodeRecordingFrames } = await import('../src/offscreen/gif-worker.ts')
+
+    const gif = await encodeRecordingFrames([
+      { base64: btoa('3x2'), delayMs: 100 },
+      // The debugger infobar shrank the viewport.
+      { base64: btoa('3x1'), delayMs: 200 },
+      // The window was enlarged.
+      { base64: btoa('4x3'), delayMs: 300 },
+    ])
+
+    const decoded = decodeGif(gif)
+    expect(decoded).toMatchObject({ width: 3, height: 2 })
+    expect(decoded.frames.map((frame) => frame.delay)).toEqual([10, 20, 30])
+    expect(decoded.frames[0]!.indices).toEqual([0, 0, 0, 0, 0, 0])
+    expect(decoded.frames[1]!.indices).toEqual([0, 0, 0, GIF_WHITE_INDEX, GIF_WHITE_INDEX, GIF_WHITE_INDEX])
+    expect(decoded.frames[2]!.indices).toEqual([0, 0, 0, 0, 0, 0])
   })
 })

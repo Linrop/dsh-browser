@@ -11,7 +11,7 @@ import type { BridgeState } from '../background/bridge.ts'
 import type { LocalEventCounts } from '../background/events.ts'
 import type { RecordingStatus } from '../content/recorder.ts'
 import type { Settings } from '../background/index.ts'
-import type { TabAffinityDecision, TabAffinityState } from '../background/tab-affinity.ts'
+import type { TabAffinityState } from '../background/tab-affinity.ts'
 import type { LiveViewFrame, LiveViewState } from '../background/live-view.ts'
 import type { ApprovalDecision, ApprovalRequest } from '../security/approval.ts'
 import { parsePageSelection, type PageSelection } from '../selection.ts'
@@ -76,8 +76,9 @@ interface TabAffinityMessage {
   state: TabAffinityState
 }
 
+/** Acknowledges a `follow` decision or a rebind; both change the controlled tab. */
 interface TabAffinityRebindResultMessage {
-  type: 'tab-affinity.rebind.result'
+  type: 'tab-affinity.response.result' | 'tab-affinity.rebind.result'
   id: string
   ok: boolean
   error?: { code: string; message: string }
@@ -152,8 +153,17 @@ export interface PanelApi {
   onSelection(callback: (selection: PageSelection | null) => void): () => void
   onSessionResumeHint(callback: (sessionId: string | null) => void): () => void
   respondToApproval(id: string, decision: ApprovalDecision): Promise<void>
-  resolveTabAffinity(revision: number, decision: TabAffinityDecision, sessionId: string | null): Promise<void>
-  rebindTabAffinity(): Promise<void>
+  /**
+   * Move the assistant to the active tab while a turn runs. Resolves once the
+   * background applied it; rejects when the page cannot be followed or the
+   * state changed since `revision`.
+   */
+  followActiveTab(revision: number, sessionId: string | null): Promise<void>
+  /**
+   * Bind `sessionId` to the active tab. Rejects when the active tab is no
+   * longer `tabId` or cannot be bound.
+   */
+  rebindTabAffinity(tabId: number, sessionId: string): Promise<void>
   /** Clear all selection state, or only the exact selection supplied. */
   clearSelection(selection?: PageSelection): Promise<void>
   /** Bring the streaming tab to the front so the user can take over. */
@@ -205,6 +215,20 @@ export function connectPanel(): PanelApi {
   const diagnosticsListeners = new Set<(counts: LocalEventCounts) => void>()
   const liveViewListeners = new Set<(state: LiveViewState) => void>()
   const liveFrameListeners = new Set<(frame: LiveViewFrame) => void>()
+
+  /** Send a controlled-tab change and settle on its correlated acknowledgement. */
+  function requestRebind(message: (id: string) => unknown): Promise<void> {
+    const id = crypto.randomUUID()
+    return new Promise<void>((resolve, reject) => {
+      const entry = { resolve, reject }
+      pendingRebinds.set(id, entry)
+      void send(message(id), { kind: 'rebind', id }).catch((cause: unknown) => {
+        if (pendingRebinds.get(id) !== entry) return
+        pendingRebinds.delete(id)
+        reject(connectionError(cause))
+      })
+    })
+  }
 
   let port: chrome.runtime.Port | null = null
   let reconnectPromise: Promise<chrome.runtime.Port> | null = null
@@ -270,6 +294,7 @@ export function connectPanel(): PanelApi {
         for (const listener of selectionListeners) listener(selection)
         break
       }
+      case 'tab-affinity.response.result':
       case 'tab-affinity.rebind.result': {
         const entry = pendingRebinds.get(msg.id)
         if (entry === undefined) return
@@ -489,23 +514,11 @@ export function connectPanel(): PanelApi {
     respondToApproval(id, decision) {
       return send({ type: 'approval.response', id, decision })
     },
-    resolveTabAffinity(revision, decision, sessionId) {
-      return send({ type: 'tab-affinity.response', revision, decision, sessionId })
+    followActiveTab(revision, sessionId) {
+      return requestRebind((id) => ({ type: 'tab-affinity.response', id, revision, decision: 'follow', sessionId }))
     },
-    rebindTabAffinity() {
-      const id = crypto.randomUUID()
-      return new Promise<void>((resolve, reject) => {
-        const entry = { resolve, reject }
-        pendingRebinds.set(id, entry)
-        void send(
-          { type: 'tab-affinity.rebind', id },
-          { kind: 'rebind', id },
-        ).catch((cause: unknown) => {
-          if (pendingRebinds.get(id) !== entry) return
-          pendingRebinds.delete(id)
-          reject(connectionError(cause))
-        })
-      })
+    rebindTabAffinity(tabId, sessionId) {
+      return requestRebind((id) => ({ type: 'tab-affinity.rebind', id, tabId, sessionId }))
     },
     clearSelection(selection) {
       return send({ type: 'selection.clear', ...(selection === undefined ? {} : { selection }) })

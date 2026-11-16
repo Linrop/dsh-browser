@@ -11,7 +11,8 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import { BRIDGE_SESSION_PURGE_METHOD } from '@yuxianglin/dsh-bridge-browser/src/protocol.ts'
 import type { ServerFrame } from '@yuxianglin/dsh-bridge-browser/src/protocol.ts'
 import type { BridgeState } from '../background/bridge.ts'
-import type { AffinityTab, TabAffinityDecision, TabAffinityState } from '../background/tab-affinity.ts'
+import { isFollowableUrl, type AffinityTab, type TabAffinityState } from '../background/tab-affinity.ts'
+import { resolveTabTarget, type TabTarget } from './tab-target.ts'
 import type { RecordingStatus } from '../content/recorder.ts'
 import { connectPanel, type PanelApi, type PanelSettings } from './api.ts'
 import { currentWindowId, readStoredValue, writeStoredValue } from './extension-context.ts'
@@ -230,70 +231,72 @@ function tabLabel(tab: AffinityTab | null, unknownTab: string): string {
   }
 }
 
-function TabAffinityBanner({
+/** One compact line shown while a turn works on a page the user is not looking at. */
+function TabAffinityLine({
   state,
   copy,
-  onDecision,
+  onSwitch,
+  onFollow,
 }: {
   state: TabAffinityState | null
   copy: PanelCopy
-  onDecision: (decision: TabAffinityDecision) => void
+  onSwitch: (tabId: number) => void
+  onFollow: () => void
 }): React.JSX.Element | null {
-  if (state === null || state.status === 'unbound' || state.status === 'following') return null
-  const controlled = tabLabel(state.controlled, copy.tabHandoff.closedTab)
-  const active = tabLabel(state.active, copy.tabHandoff.unknownTab)
+  if (state === null) return null
   const lost = state.status === 'lost'
-  const handoff = state.status === 'handoff'
-  const title = lost
-    ? copy.tabHandoff.lostTitle
-    : handoff
-      ? copy.tabHandoff.questionTitle
-      : copy.tabHandoff.backgroundTitle(controlled)
-  const body = lost
-    ? copy.tabHandoff.lostBody
-    : handoff
-      ? copy.tabHandoff.questionBody(controlled, active)
-      : state.pinned
-        ? copy.tabHandoff.pinnedBody(active)
-        : copy.tabHandoff.backgroundBody(active)
-
+  if (!lost && (state.status !== 'background' || state.active === null)) return null
+  const text = lost
+    ? copy.tabTarget.closed
+    : copy.tabTarget.workingIn(tabLabel(state.controlled, copy.tabTarget.unknownTab))
+  const controlledTabId = state.controlled?.tabId
   return (
-    <section className={`tab-affinity ${state.status}`} role={handoff || lost ? 'alert' : 'status'}>
-      <div className="tab-affinity-heading">
-        <span className="eyebrow">{copy.tabHandoff.eyebrow}</span>
-        <strong>{title}</strong>
-      </div>
-      <div className="tab-affinity-route" aria-hidden="true">
-        <span className={`tab-affinity-node ${lost ? 'closed' : 'controlled'}`}>
-          <small>{copy.tabHandoff.assistant}</small>
-          <span title={controlled}>{controlled}</span>
-        </span>
-        <span className="tab-affinity-arrow">→</span>
-        <span className="tab-affinity-node active">
-          <small>{copy.tabHandoff.you}</small>
-          <span title={active}>{active}</span>
-        </span>
-      </div>
-      <p>{body}</p>
-      <div className="tab-affinity-actions">
-        {handoff && <button className="keep" onClick={() => onDecision('keep')}>{copy.tabHandoff.keep}</button>}
-        {state.active !== null && (
-          <button className="follow" onClick={() => onDecision('follow')}>
-            {lost ? copy.tabHandoff.useCurrent : handoff ? copy.tabHandoff.follow : copy.tabHandoff.followCurrent}
-          </button>
-        )}
-        {handoff && (
-          <button className="keep-always" onClick={() => onDecision('keep-always')}>
-            {copy.tabHandoff.keepAlways}
-          </button>
-        )}
-        {!handoff && !lost && state.pinned && (
-          <button className="keep-always" onClick={() => onDecision('ask-again')}>
-            {copy.tabHandoff.askAgain}
-          </button>
-        )}
-      </div>
-    </section>
+    <div className={`tab-affinity-line${lost ? ' lost' : ''}`} role="status">
+      <span className="tab-affinity-text" title={text}>{text}</span>
+      {controlledTabId !== undefined && (
+        <button type="button" onClick={() => onSwitch(controlledTabId)}
+          aria-label={copy.tabTarget.switchToItTitle} title={copy.tabTarget.switchToItTitle}>
+          {copy.tabTarget.switchToIt}
+        </button>
+      )}
+      {state.active !== null && isFollowableUrl(state.active.url) && (
+        <button type="button" onClick={onFollow}
+          aria-label={copy.tabTarget.useThisPageTitle} title={copy.tabTarget.useThisPageTitle}>
+          {copy.tabTarget.useThisPage}
+        </button>
+      )}
+    </div>
+  )
+}
+
+/** Composer chip naming the page the next message acts on. */
+function TabTargetChip({
+  target,
+  copy,
+  onToggle,
+}: {
+  target: TabTarget
+  copy: PanelCopy
+  onToggle: () => void
+}): React.JSX.Element | null {
+  if (target.tab === null && !target.blocked) return null
+  const name = target.tab === null ? '' : tabLabel(target.tab, copy.tabTarget.unknownTab)
+  const text = target.blocked
+    ? copy.tabTarget.noPage
+    : target.onActiveTab ? copy.tabTarget.thisPage : name
+  const description = target.blocked
+    ? copy.tabTarget.noUsablePage
+    : target.toggleable
+      ? copy.tabTarget.chipToggleTitle(name)
+      : copy.tabTarget.chipTitle(name)
+  return (
+    <button type="button"
+      className={`composer-target${target.blocked ? ' blocked' : ''}`}
+      disabled={!target.toggleable}
+      onClick={onToggle}
+      aria-label={description} title={description}>
+      <span>{text}</span>
+    </button>
   )
 }
 
@@ -497,6 +500,13 @@ export function App(): React.JSX.Element {
   const [stopping, setStopping] = useState(false)
   const [approvalQueue, setApprovalQueue] = useState<ApprovalRequest[]>([])
   const [tabAffinity, setTabAffinity] = useState<TabAffinityState | null>(null)
+  // Active tab for which the user picked the controlled page for the next message.
+  const [keepControlledForTab, setKeepControlledForTab] = useState<number | null>(null)
+  const activeTabId = tabAffinity?.active?.tabId ?? null
+  const tabTarget = resolveTabTarget(tabAffinity, keepControlledForTab !== null && keepControlledForTab === activeTabId)
+  useEffect(() => { setKeepControlledForTab(null) }, [activeTabId])
+  // An idle send is in flight; its turn has not started working on a page yet.
+  const [startingTurn, setStartingTurn] = useState(false)
   const [errorText, setErrorText] = useState<string | null>(null)
   // The raw detail behind one error row (currently voice capture/transcription),
   // kept for the row's tooltip instead of leaking into the localized message.
@@ -1491,6 +1501,7 @@ const LIVE_VIEW_KEY = 'liveViewEnabled'
     setQuestionSubmissions([])
     setError(null)
     setShowSessionPicker(false)
+    setKeepControlledForTab(null)
   }
 
   async function addImageFiles(files: readonly File[]): Promise<void> {
@@ -1525,6 +1536,9 @@ const LIVE_VIEW_KEY = 'liveViewEnabled'
     if ((text === '' && submittedImages.length === 0 && submittedSelection === null)
       || busy || addingImagesRef.current || sendingRef.current || sessionChangingRef.current || id === null) return
     sendingRef.current = true
+    // An idle prompt acts on the page the chip names; a queued one stays with the running turn.
+    const target = working ? null : tabTarget
+    setStartingTurn(target !== null)
     // A prompt submitted while a turn runs is queued by the host and emits no row
     // until that turn ends, so echo it locally to keep it visible.
     const echoedWhileBusy = working
@@ -1562,6 +1576,10 @@ const LIVE_VIEW_KEY = 'liveViewEnabled'
           return
         }
       }
+      setKeepControlledForTab(null)
+      if (target?.blocked === true) throw new Error(copy.tabTarget.noUsablePage)
+      // The background snapshots the newly bound page before it forwards the prompt.
+      if (target?.rebind === true && target.tab !== null) await api.rebindTabAffinity(target.tab.tabId, id)
       const clientTimeZone = browserTimeZone()
       await api.rpc('session.prompt', {
         sessionId: id,
@@ -1601,6 +1619,7 @@ const LIVE_VIEW_KEY = 'liveViewEnabled'
         }
       }
     } finally {
+      setStartingTurn(false)
       setBusy(false)
       sendingRef.current = false
     }
@@ -1643,10 +1662,10 @@ const LIVE_VIEW_KEY = 'liveViewEnabled'
     }
   }
 
-  async function decideTabAffinity(decision: TabAffinityDecision): Promise<void> {
+  async function followActiveTab(): Promise<void> {
     if (tabAffinity === null) return
     try {
-      await api.resolveTabAffinity(tabAffinity.revision, decision, sessionRef.current)
+      await api.followActiveTab(tabAffinity.revision, sessionRef.current)
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause))
     }
@@ -1656,6 +1675,14 @@ const LIVE_VIEW_KEY = 'liveViewEnabled'
     try {
       if (recording?.active === true) await api.exportRecording()
       else await api.startRecording()
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause))
+    }
+  }
+
+  async function discardRecording(): Promise<void> {
+    try {
+      await api.clearRecording()
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause))
     }
@@ -1708,6 +1735,8 @@ const LIVE_VIEW_KEY = 'liveViewEnabled'
     if (recording.clearedAt !== undefined) return copy.app.recordingCleared
     return null
   })()
+  /** A recording that still holds frames: capturing, or encoding an export. */
+  const recordingInProgress = recording?.active === true || recording?.exporting === true
   const approvalDialog = !approvalReadyForSession(queuedApproval, sessionRef.current, sessionChanging)
     ? null
     : <ApprovalDialog request={queuedApproval!} onDecision={decideApproval} copy={copy} />
@@ -1732,7 +1761,9 @@ const LIVE_VIEW_KEY = 'liveViewEnabled'
           </button>
           <LiveViewToggle copy={copy} enabled={liveEnabled} onToggle={toggleLiveView} />
           <button className={`icon-button record-trigger${recording?.active === true ? ' recording' : ''}`}
-            disabled={state !== 'connected' || recording?.exporting === true}
+            // Recording is local to the extension: an active one can be stopped
+            // without the bridge; only starting needs the connection.
+            disabled={recording?.exporting === true || (state !== 'connected' && recording?.active !== true)}
             aria-pressed={recording?.active === true}
             onClick={() => { void toggleRecording() }}
             aria-label={recording?.active === true ? copy.app.recordStop : copy.app.record}
@@ -1741,7 +1772,14 @@ const LIVE_VIEW_KEY = 'liveViewEnabled'
           </button>
         </div>
       </header>
-      <TabAffinityBanner state={tabAffinity} copy={copy} onDecision={decideTabAffinity} />
+      {working && !startingTurn && (
+        <TabAffinityLine
+          state={tabAffinity}
+          copy={copy}
+          onSwitch={(tabId) => { void api.focusTab(tabId).catch(() => {}) }}
+          onFollow={() => { void followActiveTab() }}
+        />
+      )}
       <LiveViewPanel
         copy={copy}
         enabled={liveEnabled}
@@ -1753,7 +1791,23 @@ const LIVE_VIEW_KEY = 'liveViewEnabled'
       {recordingStatusText !== null && (
         <div className={`recording-strip${recording?.active === true ? ' active' : ''}`} role="status">
           <span className="recording-dot" aria-hidden="true" />
-          <span>{recordingStatusText}</span>
+          <span className="recording-text" title={recordingStatusText}>{recordingStatusText}</span>
+          {recordingInProgress && (
+            <button type="button" className="recording-discard"
+              onClick={() => { void discardRecording() }}
+              aria-label={copy.app.recordDiscardTitle} title={copy.app.recordDiscardTitle}>
+              {copy.app.recordDiscard}
+            </button>
+          )}
+          {!recordingInProgress && recordingError !== null && (
+            <button type="button" className="error-dismiss"
+              onClick={() => setRecordingError(null)}
+              aria-label={copy.app.dismissError} title={copy.app.dismissError}>
+              <svg viewBox="0 0 16 16" aria-hidden="true">
+                <path d="M4 4l8 8M12 4l-8 8" />
+              </svg>
+            </button>
+          )}
         </div>
       )}
       {showSessionPicker && (
@@ -2060,6 +2114,13 @@ const LIVE_VIEW_KEY = 'liveViewEnabled'
               <span>{currentModelLabel}</span>
               <ChevronDownIcon />
             </button>
+            {!working && (
+              <TabTargetChip
+                target={tabTarget}
+                copy={copy}
+                onToggle={() => setKeepControlledForTab((kept) => kept === null ? activeTabId : null)}
+              />
+            )}
             {showModelPicker && sessionModels !== null && sessionModels.options.length > 0 ? (
               <div className="composer-model-menu" role="listbox" aria-label={copy.app.selectModel}>
                 {modelMenuGroups.map((group) => (

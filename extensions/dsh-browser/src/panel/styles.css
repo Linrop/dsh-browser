@@ -204,242 +204,45 @@ textarea:focus-visible {
   background: var(--surface-glass-strong);
 }
 
-.tab-affinity {
-  position: relative;
-  flex: 0 0 auto;
-  margin: 10px 12px 0;
-  overflow: hidden;
-  padding: 12px 13px 12px 16px;
-  border: 1px solid var(--warning-border);
-  border-radius: 13px;
-  background: color-mix(in srgb, var(--warning) 4%, var(--surface));
-  box-shadow: var(--shadow-soft);
-}
-
-.tab-affinity::before {
-  position: absolute;
-  inset: 0 auto 0 0;
-  width: 3px;
-  background: var(--warning);
-  content: "";
-}
-
-.tab-affinity.background {
-  border-color: var(--blue-border);
-  background: color-mix(in srgb, var(--blue) 5%, var(--surface));
-}
-
-.tab-affinity.background::before {
-  background: var(--blue);
-}
-
-.tab-affinity.lost {
-  border-color: color-mix(in srgb, var(--danger) 32%, var(--surface));
-  background: color-mix(in srgb, var(--danger) 4%, var(--surface));
-}
-
-.tab-affinity.lost::before {
-  background: var(--danger);
-}
-
-.tab-affinity-heading {
+.tab-affinity-line {
   display: flex;
-  min-width: 0;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 3px;
-}
-
-.tab-affinity-heading .eyebrow {
-  color: var(--security);
-  font-size: calc(8.5px * var(--ui-scale));
-  letter-spacing: 0.1em;
-  white-space: nowrap;
-}
-
-.tab-affinity.background .tab-affinity-heading .eyebrow {
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 12px;
+  border-bottom: 1px solid var(--line);
+  background: var(--blue-wash);
   color: var(--blue-ink);
-}
-
-.tab-affinity.lost .tab-affinity-heading .eyebrow {
-  color: var(--danger);
-}
-
-.tab-affinity-heading strong {
-  min-width: 0;
-  color: var(--ink-strong);
-  font-family: "Avenir Next", "Segoe UI Variable Display", "PingFang SC", sans-serif;
-  font-size: calc(13.5px * var(--ui-scale));
-  font-weight: 720;
-  letter-spacing: -0.022em;
-  line-height: 1.3;
-}
-
-.tab-affinity-route {
-  position: relative;
-  display: grid;
-  min-width: 0;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 3px;
-  margin-top: 10px;
-}
-
-.tab-affinity-node {
-  position: relative;
-  z-index: 1;
-  display: grid;
-  min-width: 0;
-  grid-template-columns: 12px calc(48px * var(--ui-scale)) minmax(0, 1fr);
-  align-items: baseline;
-  gap: 5px;
-  padding: 2px 0;
-}
-
-.tab-affinity-node::before {
-  width: 8px;
-  height: 8px;
-  align-self: center;
-  border: 2px solid var(--surface);
-  border-radius: 50%;
-  background: var(--blue);
-  box-shadow: 0 0 0 1px var(--blue-ring);
-  content: "";
-}
-
-.tab-affinity-node small {
-  color: var(--faint);
-  font-size: calc(9px * var(--ui-scale));
-  font-weight: 680;
-  letter-spacing: 0.02em;
-  line-height: 1.35;
-}
-
-.tab-affinity-node > span {
-  overflow: hidden;
-  color: var(--ink);
   font-size: calc(11px * var(--ui-scale));
-  font-weight: 620;
-  line-height: 1.35;
+}
+
+.tab-affinity-line.lost {
+  background: var(--canvas-deep);
+  color: var(--ink);
+}
+
+.tab-affinity-text {
+  overflow: hidden;
+  min-width: 0;
+  flex: 1 1 auto;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.tab-affinity-node.active::before {
-  background: var(--success);
-  box-shadow: 0 0 0 1px var(--success-border);
-}
-
-.tab-affinity-node.closed::before {
-  background: var(--danger);
-  box-shadow: 0 0 0 1px color-mix(in srgb, var(--danger) 45%, var(--surface));
-}
-
-.tab-affinity-node.closed > span {
-  color: var(--faint);
-  text-decoration: line-through;
-}
-
-.tab-affinity-arrow {
-  position: absolute;
-  z-index: 0;
-  top: 10px;
-  bottom: 10px;
-  left: 3.5px;
-  width: 1px;
-  overflow: hidden;
-  background: var(--line-strong);
-  color: transparent;
-  font-size: 0;
-}
-
-.tab-affinity > p {
-  margin: 9px 0 0;
-  color: var(--muted);
-  font-size: calc(10.5px * var(--ui-scale));
-  line-height: 1.45;
-}
-
-.tab-affinity-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  row-gap: 6px;
-  margin-top: 10px;
-}
-
-.tab-affinity-actions button {
-  min-height: 32px;
-  flex: 1 1 0;
-  padding: 6px 11px;
-  border-radius: 8px;
-  cursor: pointer;
-  font-size: calc(10.5px * var(--ui-scale));
-  font-weight: 680;
-  transition: border-color 150ms ease, background-color 150ms ease, transform 150ms ease;
-}
-
-.tab-affinity-actions button:active {
-  transform: translateY(1px);
-}
-
-.tab-affinity-actions .keep {
+.tab-affinity-line button {
+  flex: 0 0 auto;
+  padding: 1px 8px;
   border: 1px solid var(--line-strong);
+  border-radius: 999px;
   background: var(--surface);
   color: var(--ink);
+  cursor: pointer;
+  font: inherit;
+  font-weight: 600;
 }
 
-.tab-affinity-actions .keep:hover {
-  border-color: var(--line-strong);
+.tab-affinity-line button:hover {
   background: var(--hover-surface);
-}
-
-.tab-affinity-actions .follow {
-  border: 1px solid var(--blue);
-  background: var(--blue);
-  color: var(--on-accent);
-}
-
-.tab-affinity-actions .follow:hover {
-  border-color: var(--blue-hover);
-  background: var(--blue-hover);
-}
-
-/* The pin controls ("stay and stop asking" / "ask on tab switch") take their
-   own full-width row so the primary answers above keep equal weight. */
-.tab-affinity-actions .keep-always {
-  flex: 1 0 100%;
-  border: 1px dashed var(--line-strong);
-  background: transparent;
-  color: var(--muted);
-}
-
-.tab-affinity-actions .keep-always:hover {
-  border-color: var(--line-strong);
-  background: var(--surface);
-  color: var(--ink);
-}
-
-.tab-affinity.background .tab-affinity-actions {
-  margin-top: 7px;
-}
-
-.tab-affinity.background .tab-affinity-actions .follow {
-  min-height: 26px;
-  flex: 0 1 auto;
-  padding: 3px 2px;
-  border: 0;
-  background: transparent;
-  color: var(--blue-ink);
-}
-
-.tab-affinity.background .tab-affinity-actions .follow::after {
-  margin-left: 4px;
-  content: "→";
-}
-
-.tab-affinity.background .tab-affinity-actions .follow:hover {
-  background: transparent;
-  color: var(--blue-hover);
 }
 
 .settings h1 {
@@ -601,6 +404,30 @@ textarea:focus-visible {
   background: var(--blue-wash);
   color: var(--blue-ink);
   font-size: calc(11px * var(--ui-scale));
+}
+
+.recording-text {
+  overflow: hidden;
+  min-width: 0;
+  flex: 1 1 auto;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.recording-discard {
+  flex: 0 0 auto;
+  padding: 1px 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--ink);
+  cursor: pointer;
+  font: inherit;
+  font-weight: 600;
+}
+
+.recording-discard:hover {
+  background: var(--hover-surface);
 }
 
 .recording-dot {
@@ -1808,6 +1635,45 @@ textarea:focus-visible {
 .composer-model-trigger:disabled {
   opacity: .55;
   cursor: default;
+}
+
+.composer-target {
+  display: inline-flex;
+  min-width: 0;
+  max-width: 50%;
+  height: 28px;
+  flex: 0 1 auto;
+  align-items: center;
+  margin-left: auto;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  font: inherit;
+  font-size: calc(13px * var(--ui-scale));
+  font-weight: 500;
+  line-height: 20px;
+}
+
+.composer-target > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.composer-target:hover:not(:disabled) {
+  background: var(--canvas-deep);
+  color: var(--ink);
+}
+
+.composer-target:disabled {
+  cursor: default;
+}
+
+.composer-target.blocked {
+  color: var(--ink);
 }
 
 .composer-model-menu {

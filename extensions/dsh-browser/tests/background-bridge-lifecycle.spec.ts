@@ -60,6 +60,9 @@ function panelPort() {
 function mockChrome(options: {
   /** Set false to model a build without the offscreen API (Firefox). */
   offscreenEnabled?: boolean
+  /** Set false to model a build without the `downloads` permission (Firefox). */
+  downloadsEnabled?: boolean
+  download?: (options: chrome.downloads.DownloadOptions) => Promise<number>
   localGet?: () => Promise<Record<string, unknown>>
   localSet?: (items: Record<string, unknown>) => Promise<void>
   tabGet?: (tabId: number) => Promise<chrome.tabs.Tab>
@@ -78,6 +81,10 @@ function mockChrome(options: {
     createDocument: vi.fn(async () => { offscreenOpen = true }),
     closeDocument: vi.fn(async () => { offscreenOpen = false }),
   }
+  const downloads = {
+    download: vi.fn(options.download ?? (async () => 7)),
+    onChanged: chromeEvent<[chrome.downloads.DownloadDelta]>(),
+  }
   const alarms = {
     create: vi.fn(),
     clear: vi.fn(async () => true),
@@ -95,7 +102,11 @@ function mockChrome(options: {
       getURL: (path: string) => `chrome-extension://test/${path}`,
       onConnect,
       onMessage: chromeEvent<[unknown, chrome.runtime.MessageSender, (response: unknown) => void]>(),
-      sendMessage: vi.fn(options.runtimeSendMessage ?? (async () => ({ ok: true, filename: 'recording.gif' }))),
+      sendMessage: vi.fn(options.runtimeSendMessage ?? (async (message: unknown) => (
+        (message as { type?: unknown }).type === 'DSH_OFFSCREEN_GIF'
+          ? { ok: true, url: 'blob:chrome-extension://test/gif-1', filename: 'recording.gif' }
+          : { ok: true }
+      ))),
     },
     sidePanel: {
       open: vi.fn(async () => {}),
@@ -142,8 +153,9 @@ function mockChrome(options: {
       onRemoved: chromeEvent<[number]>(),
     },
     ...(options.offscreenEnabled === false ? {} : { offscreen }),
+    ...(options.downloadsEnabled === false ? {} : { downloads }),
   } as unknown as typeof chrome)
-  return { alarms, offscreen, onConnect, runtime: chrome.runtime, tabs: chrome.tabs }
+  return { alarms, downloads, offscreen, onConnect, runtime: chrome.runtime, tabs: chrome.tabs, windows: chrome.windows }
 }
 
 afterEach(() => {
@@ -1299,5 +1311,296 @@ describe('recording survives a disabled keepalive', () => {
       type: 'recording',
       error: expect.stringContaining('receiving end'),
     }))
+  })
+})
+
+describe('recording export and discard', () => {
+  const BLOB_URL = 'blob:chrome-extension://test/gif-1'
+  const REVOKE = { type: 'DSH_OFFSCREEN_GIF_REVOKE', url: BLOB_URL }
+
+  /** Load the background, open one panel in window 1, and start recording. */
+  async function startRecordingSession(options: Parameters<typeof mockChrome>[0] = {}) {
+    const chromeMock = mockChrome(options)
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(null, { status: 503 })))
+    vi.stubGlobal('WebSocket', FakeWebSocket)
+    const background = await import('../src/background/index.ts')
+    const panel = panelPort()
+    chromeMock.onConnect.emit(panel.port)
+    panel.onMessage.emit({ type: 'panel.window', windowId: 1 })
+    panel.onMessage.emit({ type: 'recording.start' })
+    return { background, chromeMock, panel }
+  }
+
+  function recordingMessages(panel: ReturnType<typeof panelPort>): Array<{
+    status: { active: boolean; frames: number; exporting?: boolean; filename?: string; clearedAt?: number }
+    error?: string
+  }> {
+    return panel.postMessage.mock.calls
+      .map(([message]) => message as { type?: string })
+      .filter((message) => message.type === 'recording') as never
+  }
+
+  function lastRecording(panel: ReturnType<typeof panelPort>) {
+    return recordingMessages(panel).at(-1)
+  }
+
+  function sweptCount(panel: ReturnType<typeof panelPort>): number | undefined {
+    const diagnostics = panel.postMessage.mock.calls
+      .map(([message]) => message as { type?: string; counts?: Record<string, number> })
+      .filter((message) => message.type === 'diagnostics')
+    return diagnostics.at(-1)?.counts?.['artifact.swept']
+  }
+
+  async function waitForFrames(panel: ReturnType<typeof panelPort>, frames: number): Promise<void> {
+    await vi.waitFor(() => { expect(lastRecording(panel)?.status.frames).toBeGreaterThanOrEqual(frames) })
+  }
+
+  it('downloads the offscreen blob URL from the service worker and revokes it when the download completes', async () => {
+    const { background, chromeMock, panel } = await startRecordingSession()
+    await waitForFrames(panel, 1)
+
+    panel.onMessage.emit({ type: 'recording.export' })
+    await vi.waitFor(() => {
+      expect(chromeMock.downloads.download).toHaveBeenCalledWith({
+        url: BLOB_URL,
+        filename: 'recording.gif',
+        saveAs: false,
+      })
+    })
+    await vi.waitFor(() => {
+      expect(lastRecording(panel)?.status).toMatchObject({ active: false, frames: 0, filename: 'recording.gif' })
+    })
+    expect(lastRecording(panel)?.error).toBeUndefined()
+    // The blob lives in the offscreen document until the download settles.
+    expect(chromeMock.runtime.sendMessage).not.toHaveBeenCalledWith(REVOKE)
+    expect(background.keepAliveWanted()).toBe(true)
+
+    chromeMock.downloads.onChanged.emit({ id: 99, state: { current: 'complete' } })
+    expect(chromeMock.runtime.sendMessage).not.toHaveBeenCalledWith(REVOKE)
+    chromeMock.downloads.onChanged.emit({ id: 7, state: { current: 'in_progress' } })
+    expect(chromeMock.runtime.sendMessage).not.toHaveBeenCalledWith(REVOKE)
+
+    chromeMock.downloads.onChanged.emit({ id: 7, state: { current: 'complete' } })
+    await vi.waitFor(() => { expect(chromeMock.runtime.sendMessage).toHaveBeenCalledWith(REVOKE) })
+    await vi.waitFor(() => { expect(sweptCount(panel)).toBe(1) })
+
+    // A repeated end state releases nothing twice.
+    chromeMock.downloads.onChanged.emit({ id: 7, state: { current: 'complete' } })
+    await Promise.resolve()
+    expect(vi.mocked(chromeMock.runtime.sendMessage).mock.calls.filter(([message]) => (
+      (message as { type?: unknown }).type === REVOKE.type
+    ))).toHaveLength(1)
+  })
+
+  it('revokes the blob URL when the download is interrupted', async () => {
+    const { chromeMock, panel } = await startRecordingSession()
+    await waitForFrames(panel, 1)
+    panel.onMessage.emit({ type: 'recording.export' })
+    await vi.waitFor(() => { expect(chromeMock.downloads.download).toHaveBeenCalledOnce() })
+    await vi.waitFor(() => { expect(lastRecording(panel)?.status.filename).toBe('recording.gif') })
+
+    chromeMock.downloads.onChanged.emit({ id: 7, state: { current: 'interrupted' } })
+
+    await vi.waitFor(() => { expect(chromeMock.runtime.sendMessage).toHaveBeenCalledWith(REVOKE) })
+    await vi.waitFor(() => { expect(sweptCount(panel)).toBe(1) })
+  })
+
+  it('revokes the blob URL after the grace period when the download never reports an end state', async () => {
+    vi.useFakeTimers()
+    try {
+      // With the worker-warming lease off, only the recording holds the document.
+      const { background, chromeMock, panel } = await startRecordingSession({
+        localGet: async () => ({ dshSettings: { keepAliveEnabled: false } }),
+      })
+      await waitForFrames(panel, 1)
+      panel.onMessage.emit({ type: 'recording.export' })
+      await vi.waitFor(() => { expect(lastRecording(panel)?.status.filename).toBe('recording.gif') })
+
+      // Polling above already moved the fake clock a little, hence the margin.
+      await vi.advanceTimersByTimeAsync(background.RECORDING_BLOB_GRACE_MS - 5_000)
+      expect(chromeMock.runtime.sendMessage).not.toHaveBeenCalledWith(REVOKE)
+      expect(background.keepAliveWanted()).toBe(true)
+      await vi.advanceTimersByTimeAsync(5_000)
+
+      expect(chromeMock.runtime.sendMessage).toHaveBeenCalledWith(REVOKE)
+      expect(sweptCount(panel)).toBe(1)
+      expect(background.keepAliveWanted()).toBe(false)
+      await vi.waitFor(() => { expect(chromeMock.offscreen.closeDocument).toHaveBeenCalled() })
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('shows each frame until the next capture and holds the last one for a capture interval', async () => {
+    vi.useFakeTimers()
+    try {
+      const { background, chromeMock, panel } = await startRecordingSession()
+      await waitForFrames(panel, 1)
+      await vi.advanceTimersByTimeAsync(background.RECORDING_CAPTURE_INTERVAL_MS)
+      await waitForFrames(panel, 2)
+
+      panel.onMessage.emit({ type: 'recording.export' })
+      await vi.waitFor(() => { expect(chromeMock.downloads.download).toHaveBeenCalledOnce() })
+
+      const request = vi.mocked(chromeMock.runtime.sendMessage).mock.calls
+        .map(([message]) => message as { type?: string; frames?: Array<{ delayMs: number }> })
+        .find((message) => message.type === 'DSH_OFFSCREEN_GIF')
+      const delays = request?.frames?.map((frame) => frame.delayMs) ?? []
+      expect(delays.length).toBeGreaterThanOrEqual(2)
+      expect(delays[0]).toBeGreaterThan(0)
+      expect(delays.at(-1)).toBe(background.RECORDING_CAPTURE_INTERVAL_MS)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('keeps the export failure visible across capture ticks and releases the blob of a download that cannot start', async () => {
+    vi.useFakeTimers()
+    try {
+      const { background, chromeMock, panel } = await startRecordingSession({
+        download: async () => { throw new Error('Download blocked by policy') },
+      })
+      await waitForFrames(panel, 1)
+
+      panel.onMessage.emit({ type: 'recording.export' })
+      await vi.waitFor(() => { expect(lastRecording(panel)?.error).toBe('Download blocked by policy') })
+      expect(lastRecording(panel)?.status).toMatchObject({ active: true })
+      expect(lastRecording(panel)?.status.exporting).toBeUndefined()
+      expect(chromeMock.runtime.sendMessage).toHaveBeenCalledWith(REVOKE)
+
+      // Capture resumes; every later state push still carries the failure.
+      const before = recordingMessages(panel).length
+      const framesBefore = lastRecording(panel)!.status.frames
+      await vi.advanceTimersByTimeAsync(background.RECORDING_CAPTURE_INTERVAL_MS * 2)
+      await waitForFrames(panel, framesBefore + 1)
+      const later = recordingMessages(panel).slice(before)
+      expect(later.length).toBeGreaterThan(0)
+      expect(later.every((message) => message.error === 'Download blocked by policy')).toBe(true)
+
+      // A panel that asks for the state again sees the failure too.
+      panel.onMessage.emit({ type: 'request-status' })
+      expect(lastRecording(panel)?.error).toBe('Download blocked by policy')
+
+      // Discarding ends the recording and the failure with it.
+      panel.onMessage.emit({ type: 'recording.clear' })
+      expect(lastRecording(panel)?.status).toMatchObject({ active: false, frames: 0 })
+      expect(lastRecording(panel)?.error).toBeUndefined()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('clears a kept failure when the user stops again', async () => {
+    let attempts = 0
+    const { chromeMock, panel } = await startRecordingSession({
+      download: async () => {
+        attempts += 1
+        if (attempts === 1) throw new Error('Download blocked by policy')
+        return 7
+      },
+    })
+    await waitForFrames(panel, 1)
+    panel.onMessage.emit({ type: 'recording.export' })
+    await vi.waitFor(() => { expect(lastRecording(panel)?.error).toBe('Download blocked by policy') })
+
+    panel.onMessage.emit({ type: 'recording.export' })
+
+    await vi.waitFor(() => { expect(lastRecording(panel)?.status.filename).toBe('recording.gif') })
+    expect(lastRecording(panel)?.error).toBeUndefined()
+    expect(chromeMock.downloads.download).toHaveBeenCalledTimes(2)
+  })
+
+  it('reports an encoder failure and keeps the frames for a retry', async () => {
+    const { chromeMock, panel } = await startRecordingSession({
+      runtimeSendMessage: async (message) => (
+        (message as { type?: unknown }).type === 'DSH_OFFSCREEN_GIF'
+          ? { ok: false, error: 'The GIF encoder worker stopped' }
+          : { ok: true }
+      ),
+    })
+    await waitForFrames(panel, 1)
+
+    panel.onMessage.emit({ type: 'recording.export' })
+
+    await vi.waitFor(() => { expect(lastRecording(panel)?.error).toBe('The GIF encoder worker stopped') })
+    expect(lastRecording(panel)?.status.active).toBe(true)
+    expect(lastRecording(panel)?.status.frames).toBeGreaterThanOrEqual(1)
+    expect(chromeMock.downloads.download).not.toHaveBeenCalled()
+  })
+
+  it('discards a recording that captured no frames', async () => {
+    const { background, chromeMock, panel } = await startRecordingSession({
+      captureVisibleTab: async () => { throw new Error('Cannot capture this page') },
+    })
+    await vi.waitFor(() => { expect(chromeMock.tabs.captureVisibleTab).toHaveBeenCalled() })
+    await vi.waitFor(() => { expect(lastRecording(panel)?.status).toMatchObject({ active: true, frames: 0 }) })
+
+    // Stopping has nothing to export; the reason stays with the recording.
+    panel.onMessage.emit({ type: 'recording.export' })
+    expect(lastRecording(panel)).toMatchObject({
+      status: { active: true, frames: 0 },
+      error: 'Nothing has been recorded yet',
+    })
+    expect(chromeMock.downloads.download).not.toHaveBeenCalled()
+
+    panel.onMessage.emit({ type: 'recording.clear' })
+
+    expect(lastRecording(panel)?.status).toMatchObject({ active: false, frames: 0 })
+    expect(lastRecording(panel)?.status.clearedAt).toEqual(expect.any(Number))
+    expect(lastRecording(panel)?.error).toBeUndefined()
+    panel.onDisconnect.emit()
+    expect(background.keepAliveWanted()).toBe(false)
+  })
+
+  it('discards while encoding without downloading the finished GIF', async () => {
+    let finishEncode!: (reply: unknown) => void
+    const { chromeMock, panel } = await startRecordingSession({
+      runtimeSendMessage: async (message) => {
+        if ((message as { type?: unknown }).type !== 'DSH_OFFSCREEN_GIF') return { ok: true }
+        return await new Promise((resolve) => { finishEncode = resolve })
+      },
+    })
+    await waitForFrames(panel, 1)
+    panel.onMessage.emit({ type: 'recording.export' })
+    await vi.waitFor(() => { expect(lastRecording(panel)?.status.exporting).toBe(true) })
+    await vi.waitFor(() => { expect(finishEncode).toBeTypeOf('function') })
+
+    panel.onMessage.emit({ type: 'recording.clear' })
+    expect(lastRecording(panel)?.status).toMatchObject({ active: false, frames: 0 })
+    finishEncode({ ok: true, url: BLOB_URL, filename: 'recording.gif' })
+
+    await vi.waitFor(() => { expect(chromeMock.runtime.sendMessage).toHaveBeenCalledWith(REVOKE) })
+    expect(chromeMock.downloads.download).not.toHaveBeenCalled()
+    expect(lastRecording(panel)?.status.filename).toBeUndefined()
+  })
+
+  it('ends the recording when its window closes', async () => {
+    const { background, chromeMock, panel } = await startRecordingSession()
+    await waitForFrames(panel, 1)
+    const windowRemoved = chromeMock.windows.onRemoved as unknown as { emit: (windowId: number) => void }
+
+    windowRemoved.emit(2)
+    expect(lastRecording(panel)?.status.active).toBe(true)
+
+    windowRemoved.emit(1)
+    expect(lastRecording(panel)?.status).toMatchObject({ active: false, frames: 0 })
+    panel.onDisconnect.emit()
+    expect(background.keepAliveWanted()).toBe(false)
+  })
+
+  it.each([
+    ['the offscreen API', { offscreenEnabled: false }],
+    ['the downloads permission', { downloadsEnabled: false }],
+  ])('refuses to start a recording in a browser without %s', async (_label, options) => {
+    const { background, chromeMock, panel } = await startRecordingSession(options)
+
+    expect(lastRecording(panel)).toMatchObject({
+      status: { active: false, frames: 0 },
+      error: 'This browser cannot export a recording as a GIF',
+    })
+    await Promise.resolve()
+    expect(chromeMock.tabs.captureVisibleTab).not.toHaveBeenCalled()
+    panel.onDisconnect.emit()
+    expect(background.keepAliveWanted()).toBe(false)
   })
 })

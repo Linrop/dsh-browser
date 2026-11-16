@@ -187,7 +187,7 @@ describe('background contextual session continuity', () => {
 
     chromeMock.tabs.set(1, { ...first, active: false })
     chromeMock.tabs.set(2, tab(2, 'https://example.com/second'))
-    panel.onMessage.emit({ type: 'tab-affinity.rebind', id: 'rebind' })
+    panel.onMessage.emit({ type: 'tab-affinity.rebind', id: 'rebind', tabId: 2 })
 
     await vi.waitFor(() => {
       expect(panel.postMessage).toHaveBeenCalledWith({ type: 'tab-affinity.rebind.result', id: 'rebind', ok: true })

@@ -9,7 +9,7 @@
  * @module
  */
 
-import { encodeGif, quantizeFrame, type GifFrameInput } from './gif-encoder.ts'
+import { encodeGif, fitFrameIndices, quantizeFrame, type GifFrameInput } from './gif-encoder.ts'
 
 /** One captured frame as it arrives from the offscreen document. */
 export interface WorkerGifFrame {
@@ -53,17 +53,29 @@ async function decodeFrame(base64: string): Promise<{ rgba: Uint8ClampedArray; w
 
 /**
  * Encode a whole recording.
+ *
+ * The first frame sets the animation size. A later frame captured at another
+ * viewport size (a debugger infobar, a window resize) is cropped or padded to
+ * it instead of failing the export.
  * @param frames - captured PNG frames in playback order.
  * @returns the GIF bytes.
  */
 export async function encodeRecordingFrames(frames: readonly WorkerGifFrame[]): Promise<Uint8Array> {
   const encoded: GifFrameInput[] = []
+  let size: { width: number; height: number } | undefined
   for (const frame of frames) {
     const decoded = await decodeFrame(frame.base64)
+    size ??= { width: decoded.width, height: decoded.height }
     encoded.push({
-      indices: quantizeFrame(decoded.rgba, decoded.width, decoded.height),
-      width: decoded.width,
-      height: decoded.height,
+      indices: fitFrameIndices(
+        quantizeFrame(decoded.rgba, decoded.width, decoded.height),
+        decoded.width,
+        decoded.height,
+        size.width,
+        size.height,
+      ),
+      width: size.width,
+      height: size.height,
       delayMs: frame.delayMs,
     })
   }

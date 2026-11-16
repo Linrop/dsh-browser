@@ -12,9 +12,9 @@
  * frames from banding into the nearest cube corners.
  *
  * GIF has no alpha channel, so translucent pixels are composited over white
- * before quantization. Frames must share one size; a mismatch is a caller bug
- * (the recorder captures a fixed viewport) and throws instead of silently
- * cropping.
+ * before quantization. {@link encodeGif} requires frames of one size; captures
+ * whose viewport changed mid-recording go through {@link fitFrameIndices}
+ * first.
  *
  * @module
  */
@@ -134,6 +134,45 @@ export function quantizeFrame(rgba: Uint8Array | Uint8ClampedArray, width: numbe
     indices[pixel] = nearestPaletteIndex(red, green, blue)
   }
   return indices
+}
+
+/** Palette index of white (the last color-cube entry), used to pad short frames. */
+export const GIF_WHITE_INDEX = 215
+
+/**
+ * Fit quantized pixels to another frame size, anchored at the top-left corner.
+ *
+ * Pixels outside the target are cropped and uncovered target pixels are filled,
+ * so content keeps its position when the viewport shrinks or grows mid-recording.
+ * @param indices - `width * height` palette indices, row-major.
+ * @param width - source width in pixels.
+ * @param height - source height in pixels.
+ * @param targetWidth - output width in pixels.
+ * @param targetHeight - output height in pixels.
+ * @param fill - palette index for uncovered pixels (default: white).
+ * @returns `targetWidth * targetHeight` indices; the input array when the sizes already match.
+ */
+export function fitFrameIndices(
+  indices: Uint8Array,
+  width: number,
+  height: number,
+  targetWidth: number,
+  targetHeight: number,
+  fill: number = GIF_WHITE_INDEX,
+): Uint8Array {
+  assertDimensions(width, height)
+  assertDimensions(targetWidth, targetHeight)
+  if (indices.length !== width * height) {
+    throw new Error(`Frame has ${indices.length} indices for ${width}×${height} pixels`)
+  }
+  if (width === targetWidth && height === targetHeight) return indices
+  const fitted = new Uint8Array(targetWidth * targetHeight).fill(fill)
+  const columns = Math.min(width, targetWidth)
+  const rows = Math.min(height, targetHeight)
+  for (let row = 0; row < rows; row += 1) {
+    fitted.set(indices.subarray(row * width, row * width + columns), row * targetWidth)
+  }
+  return fitted
 }
 
 /**

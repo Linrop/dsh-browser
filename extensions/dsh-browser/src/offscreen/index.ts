@@ -10,13 +10,15 @@
  * The same document owns GIF encoding for recordings, because a service
  * worker cannot hold an <img>/canvas decode pipeline and a Worker may not be
  * created from it. Frames arrive as base64 PNG captures, the worker quantizes
- * and encodes them off the main thread, and the service worker is told the
- * resulting file name. The blob URL is revoked once the download settles, so a
- * recording never leaves a live object URL behind.
+ * and encodes them off the main thread, and the reply carries a blob URL for
+ * the GIF plus its file name. This document only encodes: `chrome.runtime` is
+ * the only extension API available here, so the service worker issues the
+ * download and sends {@link OFFSCREEN_GIF_REVOKE_MESSAGE} once the blob URL is
+ * no longer needed.
  *
  * The document is created by the background entry (`chrome.offscreen`) and is
  * absent on Firefox, where the half-minute `alarms` entry remains the only
- * keepalive and recordings report that export is unavailable.
+ * keepalive and the background refuses to start a recording.
  *
  * @module
  */
@@ -27,12 +29,9 @@ export const SW_KEEPALIVE_MESSAGE = 'SW_KEEPALIVE' as const
 /** Cadence: well inside the worker's ~30 s idle window. */
 export const SW_KEEPALIVE_INTERVAL_MS = 20_000
 
-import { OFFSCREEN_GIF_MESSAGE, OFFSCREEN_GIF_SWEPT_MESSAGE } from '../content/recorder.ts'
+import { OFFSCREEN_GIF_MESSAGE, OFFSCREEN_GIF_REVOKE_MESSAGE } from '../content/recorder.ts'
 
-export { OFFSCREEN_GIF_MESSAGE, OFFSCREEN_GIF_SWEPT_MESSAGE }
-
-/** How long a finished download keeps its blob URL before the fallback revoke. */
-const BLOB_URL_GRACE_MS = 120_000
+export { OFFSCREEN_GIF_MESSAGE, OFFSCREEN_GIF_REVOKE_MESSAGE }
 
 /** One captured frame as the background sends it. */
 export interface OffscreenGifFrame {
@@ -42,10 +41,12 @@ export interface OffscreenGifFrame {
   delayMs: number
 }
 
-/** Result of one encode+download request. */
+/** Result of one encode request. */
 export interface OffscreenGifResult {
   ok: boolean
-  /** Downloaded file name; present when the download started. */
+  /** Blob URL of the encoded GIF; live until it is revoked or the document closes. */
+  url?: string
+  /** Suggested download file name; present with `url`. */
   filename?: string
   /** Human-readable failure reason. */
   error?: string
@@ -142,60 +143,36 @@ export function recordingFilename(at: Date): string {
   return `dsh-recording-${at.toISOString().replace(/[:.]/g, '-')}.gif`
 }
 
-/** Start the download and resolve once Chrome accepted it. */
-async function startDownload(bytes: Uint8Array, filename: string): Promise<void> {
-  const buffer = bytes.buffer
-  const body: ArrayBuffer = buffer instanceof ArrayBuffer
-    ? buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength)
-    : new Uint8Array(bytes).buffer as ArrayBuffer
-  const url = URL.createObjectURL(new Blob([body], { type: 'image/gif' }))
-  let settled = false
-  const revoke = (): void => {
-    if (settled) return
-    settled = true
-    URL.revokeObjectURL(url)
-    void chrome.runtime.sendMessage({ type: OFFSCREEN_GIF_SWEPT_MESSAGE, filename }).catch(() => {
-      /* The worker may be gone; the counter is diagnostics only. */
-    })
-  }
-  const onChanged = (delta: chrome.downloads.DownloadDelta): void => {
-    if (delta.id !== downloadId) return
-    if (delta.state?.current === 'complete' || delta.state?.current === 'interrupted') revoke()
-  }
-  let downloadId: number
-  try {
-    downloadId = await new Promise<number>((resolve, reject) => {
-      chrome.downloads.download({ url, filename, saveAs: false }, (id) => {
-        const failure = chrome.runtime.lastError
-        if (failure !== undefined) reject(new Error(failure.message ?? 'The download could not start'))
-        else resolve(id)
-      })
-    })
-  } catch (cause) {
-    revoke()
-    throw cause
-  }
-  chrome.downloads.onChanged.addListener(onChanged)
-  // A download that never reports a state (browser closed mid-write, listener
-  // lost with the document) must not pin the blob forever.
-  setTimeout(() => {
-    chrome.downloads.onChanged.removeListener(onChanged)
-    revoke()
-  }, BLOB_URL_GRACE_MS)
+/** Blob URLs handed to the service worker and not yet revoked. */
+const liveBlobUrls = new Set<string>()
+
+/**
+ * Release one blob URL created by {@link exportRecording}.
+ * @param url - the URL from an earlier encode reply.
+ * @returns whether the URL was still live.
+ */
+export function revokeRecordingUrl(url: string): boolean {
+  if (!liveBlobUrls.delete(url)) return false
+  URL.revokeObjectURL(url)
+  return true
 }
 
 /**
- * Encode one recording and download it as a GIF.
+ * Encode one recording and expose it as a blob URL.
  * @param frames - captured frames in playback order.
- * @returns the download outcome; failures are returned, not thrown.
+ * @returns the blob URL and file name; failures are returned, not thrown.
  */
 export async function exportRecording(frames: readonly OffscreenGifFrame[]): Promise<OffscreenGifResult> {
   if (frames.length === 0) return { ok: false, error: 'No frames were captured' }
   try {
     const bytes = await encodeRecording(frames)
-    const filename = recordingFilename(new Date())
-    await startDownload(bytes, filename)
-    return { ok: true, filename }
+    const buffer = bytes.buffer
+    const body: ArrayBuffer = buffer instanceof ArrayBuffer
+      ? buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength)
+      : new Uint8Array(bytes).buffer as ArrayBuffer
+    const url = URL.createObjectURL(new Blob([body], { type: 'image/gif' }))
+    liveBlobUrls.add(url)
+    return { ok: true, url, filename: recordingFilename(new Date()) }
   } catch (cause) {
     return { ok: false, error: cause instanceof Error ? cause.message : String(cause) }
   }
@@ -208,6 +185,11 @@ chrome.runtime.onMessage.addListener((message: unknown, _sender, sendResponse) =
   if ((message as { type?: unknown }).type === SW_KEEPALIVE_STOP_MESSAGE) {
     stopSwKeepAlive()
     sendResponse({ ok: true })
+    return
+  }
+  if ((message as { type?: unknown }).type === OFFSCREEN_GIF_REVOKE_MESSAGE) {
+    const url = (message as { url?: unknown }).url
+    sendResponse({ ok: true, revoked: typeof url === 'string' && revokeRecordingUrl(url) })
     return
   }
   if ((message as { type?: unknown }).type !== OFFSCREEN_GIF_MESSAGE) return

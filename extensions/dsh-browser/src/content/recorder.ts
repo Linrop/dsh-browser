@@ -14,11 +14,11 @@
  * @module
  */
 
-/** Background → offscreen: encode and download one recording. */
+/** Background → offscreen: encode one recording; the reply carries a blob URL. */
 export const OFFSCREEN_GIF_MESSAGE = 'DSH_OFFSCREEN_GIF' as const
 
-/** Offscreen → background: the downloaded blob URL was released. */
-export const OFFSCREEN_GIF_SWEPT_MESSAGE = 'DSH_OFFSCREEN_GIF_SWEPT' as const
+/** Background → offscreen: release the blob URL of one encoded recording. */
+export const OFFSCREEN_GIF_REVOKE_MESSAGE = 'DSH_OFFSCREEN_GIF_REVOKE' as const
 
 /** One captured frame, in the order it was recorded. */
 export interface RecordingFrame {
@@ -26,7 +26,7 @@ export interface RecordingFrame {
   base64: string
   /** What produced the frame: a tool action name or `timer`. */
   action: string
-  /** Milliseconds this frame stays on screen (time since the previous one). */
+  /** Milliseconds since the previous capture; 0 for the first frame. */
   delay: number
   viewportWidth: number
   viewportHeight: number
@@ -70,7 +70,7 @@ export interface RecordingStats {
 /** Panel-facing recording state. */
 export interface RecordingStatus extends RecordingStats {
   active: boolean
-  /** True while the offscreen document is encoding and downloading. */
+  /** True while the recording is being encoded and handed to the downloader. */
   exporting?: boolean
   /** Set when an export finished and the frames were released. */
   clearedAt?: number
@@ -179,6 +179,20 @@ export class RecordingBuffer {
     this.droppedCount += dropped
     return dropped
   }
+}
+
+/**
+ * Display duration of each frame in an exported animation.
+ *
+ * A frame stays on screen until the next one was captured, so frame `i` plays
+ * for the capture gap stored on frame `i + 1`; the last frame has no successor
+ * and holds for `finalHoldMs`.
+ * @param frames - retained frames, oldest first.
+ * @param finalHoldMs - display duration of the last frame.
+ * @returns one duration in milliseconds per frame, in the same order.
+ */
+export function playbackDelays(frames: readonly RecordingFrame[], finalHoldMs: number): number[] {
+  return frames.map((_, index) => frames[index + 1]?.delay ?? finalHoldMs)
 }
 
 /**

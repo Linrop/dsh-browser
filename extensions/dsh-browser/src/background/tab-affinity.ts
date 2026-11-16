@@ -3,13 +3,10 @@
  *
  * The controller deliberately separates Chrome event handling from the
  * affinity rules so transitions can be tested without a browser runtime.
- * A manual tab switch never silently changes the tool target: it creates a
- * handoff decision, and tool dispatch remains blocked until the user chooses.
- * `keep-always` is the one way out of that per-switch prompt: it pins the
- * controlled tab so later switches resolve straight to `background` instead of
- * asking again, and `ask-again` reverses it without disturbing the binding.
- * Pinning never widens what the tools may touch — the target is still exactly
- * the tab the user already approved — and any change of binding clears it.
+ * A manual tab switch never changes the tool target and never blocks it: the
+ * tools keep operating the controlled tab (`background`) until the user
+ * explicitly follows the page they are looking at or a session is rebound.
+ * Only followable pages (see {@link isFollowableUrl}) can be followed.
  *
  * @module
  */
@@ -20,18 +17,43 @@ export interface AffinityTab {
   windowId: number
   title: string
   url: string
-  /** Chrome tab-group id, or -1 when the tab is ungrouped. */
-  groupId?: number
 }
 
-export type TabAffinityStatus = 'unbound' | 'following' | 'handoff' | 'background' | 'lost'
-export type TabAffinityDecision = 'keep' | 'follow' | 'keep-always' | 'ask-again'
+export type TabAffinityStatus = 'unbound' | 'following' | 'background' | 'lost'
+/** The one panel decision: use the page the user is looking at. */
+export type TabAffinityDecision = 'follow'
 
 /** Narrow an untrusted panel message field to a decision. */
 export function isTabAffinityDecision(value: unknown): value is TabAffinityDecision {
-  return value === 'keep' || value === 'follow'
-    || value === 'keep-always' || value === 'ask-again'
+  return value === 'follow'
 }
+
+/**
+ * Whether the assistant may be pointed at a page by the user.
+ *
+ * Only web and local-file documents qualify; browser-internal pages, extension
+ * pages and tabs without a URL cannot be operated and are never offered.
+ * @param url - the tab URL as Chrome reports it.
+ * @returns true for `http:`, `https:` and `file:` URLs.
+ */
+export function isFollowableUrl(url: string): boolean {
+  let protocol: string
+  try {
+    protocol = new URL(url).protocol
+  } catch {
+    return false
+  }
+  return protocol === 'http:' || protocol === 'https:' || protocol === 'file:'
+}
+
+/**
+ * Outcome of a `follow` decision.
+ *
+ * `stale` means the panel decided on an older revision, `unavailable` that
+ * there is no other active tab to follow, and `not-followable` that the active
+ * page cannot be operated.
+ */
+export type TabFollowOutcome = 'followed' | 'stale' | 'unavailable' | 'not-followable'
 
 /** Serializable state sent from the service worker to every side panel. */
 export interface TabAffinityState {
@@ -39,14 +61,11 @@ export interface TabAffinityState {
   status: TabAffinityStatus
   controlled: AffinityTab | null
   active: AffinityTab | null
-  /** True once the user chose `keep-always`; tab switches stop prompting. */
-  pinned: boolean
 }
 
 export type TabTargetResolution =
   | { kind: 'initial' }
   | { kind: 'target'; tab: AffinityTab }
-  | { kind: 'handoff' }
   | { kind: 'lost' }
 
 /**
@@ -70,17 +89,9 @@ function sameTab(left: AffinityTab | null, right: AffinityTab | null): boolean {
 export class TabAffinityController {
   private controlled: AffinityTab | null = null
   private active: AffinityTab | null = null
-  private keptActiveTabId: number | null = null
-  private pinned = false
   private hasBound = false
   private lost = false
   private revision = 0
-  /**
-   * Dedicated tab group that scopes the current task. While the active tab
-   * belongs to it, switching tabs is not a handoff: the model keeps operating
-   * its tab and the panel asks nothing.
-   */
-  private scopedGroupId: number | null = null
   private sessionTabs = new Map<string, AffinityTab>()
   private focusedSessionId: string | null = null
   private readonly ownedTabs = new Map<number, TabOwnershipOrigin>()
@@ -99,20 +110,7 @@ export class TabAffinityController {
       status: this.status(),
       controlled: this.controlled === null ? null : { ...this.controlled },
       active: this.active === null ? null : { ...this.active },
-      pinned: this.pinned,
     }
-  }
-
-  /**
-   * Record the dedicated group that scopes this task.
-   * @param groupId - dedicated group id, or null to drop the scope.
-   * @returns whether the scope changed.
-   */
-  setGroupScope(groupId: number | null): boolean {
-    if (this.scopedGroupId === groupId) return false
-    this.scopedGroupId = groupId
-    this.revision += 1
-    return true
   }
 
   /** Tabs this connection owns, in insertion order. */
@@ -120,14 +118,8 @@ export class TabAffinityController {
     return [...this.ownedTabs.keys()]
   }
 
-  /** Current dedicated-group scope, or null when the task has none. */
-  groupScope(): number | null {
-    return this.scopedGroupId
-  }
-
   /** Associate a session with its controlled tab. */
   bindSession(sessionId: string, tab: AffinityTab): void {
-    this.scopedGroupId = null
     this.sessionTabs.set(sessionId, { ...tab })
     this.claimTab(tab.tabId, 'bound')
   }
@@ -161,40 +153,17 @@ export class TabAffinityController {
 
   /** Focus or select a session to align the visible controlled tab in the panel. */
   focusSession(sessionId: string): boolean {
-    this.scopedGroupId = null
     const previousFocusedSessionId = this.focusedSessionId
     const previousControlled = this.controlled
-    const previousKept = this.keptActiveTabId
     const previousLost = this.lost
-    const previousPinned = this.pinned
     this.focusedSessionId = sessionId
     const tab = this.sessionTabs.get(sessionId)
-    if (tab === undefined) {
-      this.controlled = null
-      this.keptActiveTabId = null
-      this.pinned = false
-      this.hasBound = true
-      this.lost = true
-    } else {
-      this.controlled = { ...tab }
-      this.hasBound = true
-      this.lost = false
-      this.keptActiveTabId = this.active !== null && this.active.tabId !== tab.tabId
-        ? this.active.tabId
-        : null
-      // A pin belongs to the tab it was made for, so it survives re-focusing the
-      // same binding (session resume replays the focused session) and is dropped
-      // only when focus actually moves the controlled tab. Identity here is the
-      // tab id alone, not sameTab(): that compares title and url for change
-      // detection, and a restored session snapshot routinely disagrees with the
-      // live tab on both after the page has navigated.
-      if (previousControlled?.tabId !== this.controlled.tabId) this.pinned = false
-    }
+    this.controlled = tab === undefined ? null : { ...tab }
+    this.hasBound = true
+    this.lost = tab === undefined
     const changed = previousFocusedSessionId !== sessionId
       || !sameTab(previousControlled, this.controlled)
-      || previousKept !== this.keptActiveTabId
       || previousLost !== this.lost
-      || previousPinned !== this.pinned
     if (changed) this.revision += 1
     return changed
   }
@@ -203,33 +172,25 @@ export class TabAffinityController {
   observeActive(tab: AffinityTab): boolean {
     const previousActive = this.active
     const previousControlled = this.controlled
-    const previousKept = this.keptActiveTabId
     this.active = { ...tab }
-    if (this.controlled?.tabId === tab.tabId) {
-      this.controlled = { ...tab }
-      this.keptActiveTabId = null
-    } else if (previousActive?.tabId !== tab.tabId) {
-      this.keptActiveTabId = null
-    }
-    return this.bumpIfChanged(previousActive, previousControlled, previousKept)
+    if (this.controlled?.tabId === tab.tabId) this.controlled = { ...tab }
+    return this.bumpIfChanged(previousActive, previousControlled)
   }
 
   /** Refresh title/URL metadata without interpreting it as a tab switch. */
   observeTab(tab: AffinityTab): boolean {
     const previousActive = this.active
     const previousControlled = this.controlled
-    const previousKept = this.keptActiveTabId
     if (this.active?.tabId === tab.tabId) this.active = { ...tab }
     if (this.controlled?.tabId === tab.tabId) this.controlled = { ...tab }
     for (const [sid, sTab] of this.sessionTabs.entries()) {
       if (sTab.tabId === tab.tabId) this.sessionTabs.set(sid, { ...tab })
     }
-    return this.bumpIfChanged(previousActive, previousControlled, previousKept)
+    return this.bumpIfChanged(previousActive, previousControlled)
   }
 
   /** Bind the first prompt/direct browser call to the then-active tab. */
   bindInitial(tab: AffinityTab, sessionId?: string): boolean {
-    this.scopedGroupId = null
     const sid = sessionId?.trim()
     if (sid !== undefined && sid !== '') {
       if (this.sessionTabs.has(sid)) return false
@@ -241,8 +202,6 @@ export class TabAffinityController {
         this.controlled = { ...tab }
         this.hasBound = true
         this.lost = false
-        this.keptActiveTabId = null
-        this.pinned = false
       }
       this.revision += 1
       return true
@@ -251,8 +210,6 @@ export class TabAffinityController {
     this.active = { ...tab }
     this.controlled = { ...tab }
     this.hasBound = true
-    this.keptActiveTabId = null
-    this.pinned = false
     this.revision += 1
     return true
   }
@@ -267,8 +224,6 @@ export class TabAffinityController {
     this.focusedSessionId = sid
     this.active = { ...tab }
     this.controlled = { ...tab }
-    this.keptActiveTabId = null
-    this.pinned = false
     this.hasBound = true
     this.lost = false
     if (!sameTab(previous ?? null, tab)) this.revision += 1
@@ -280,8 +235,6 @@ export class TabAffinityController {
     const sid = sessionId?.trim()
     this.active = { ...tab }
     this.controlled = { ...tab }
-    this.keptActiveTabId = null
-    this.pinned = false
     this.hasBound = true
     this.lost = false
     this.claimTab(tab.tabId, 'bound')
@@ -297,10 +250,6 @@ export class TabAffinityController {
   rebindControlled(tab: AffinityTab, sessionId?: string): boolean {
     const sid = sessionId?.trim()
     this.controlled = { ...tab }
-    this.keptActiveTabId = this.active !== null && this.active.tabId !== tab.tabId
-      ? this.active.tabId
-      : null
-    this.pinned = false
     this.hasBound = true
     this.lost = false
     this.claimTab(tab.tabId, 'bound')
@@ -318,19 +267,6 @@ export class TabAffinityController {
     this.controlled = { ...tab }
     this.claimTab(tab.tabId, 'bound')
     this.hasBound = true
-    this.revision += 1
-    return true
-  }
-
-  /**
-   * Rehydrate a `keep-always` choice after an MV3 worker restart.
-   *
-   * Only valid once a controlled tab exists, so a stale pin can never suppress
-   * the handoff prompt for a binding the user has not approved.
-   */
-  restorePinned(): boolean {
-    if (this.controlled === null || this.pinned) return false
-    this.pinned = true
     this.revision += 1
     return true
   }
@@ -419,16 +355,13 @@ export class TabAffinityController {
     }
     const previousActive = this.active
     const previousControlled = this.controlled
-    const previousKept = this.keptActiveTabId
     if (this.controlled?.tabId === tabId) {
       this.controlled = null
-      this.keptActiveTabId = null
-      this.pinned = false
       this.hasBound = true
       this.lost = true
     }
     if (this.active?.tabId === tabId) this.active = null
-    return this.bumpIfChanged(previousActive, previousControlled, previousKept) || sessionRemoved || ownershipRemoved
+    return this.bumpIfChanged(previousActive, previousControlled) || sessionRemoved || ownershipRemoved
   }
 
   /** Transfer tracked identity when Chrome replaces a tab without a user switch. */
@@ -446,51 +379,36 @@ export class TabAffinityController {
         sessionReplaced = true
       }
     }
-    if (this.controlled?.tabId !== removedTabId
-      && this.active?.tabId !== removedTabId
-      && this.keptActiveTabId !== removedTabId) {
+    if (this.controlled?.tabId !== removedTabId && this.active?.tabId !== removedTabId) {
       if (sessionReplaced) this.revision += 1
       return sessionReplaced
     }
     const previousActive = this.active
     const previousControlled = this.controlled
-    const previousKept = this.keptActiveTabId
     if (this.controlled?.tabId === removedTabId) {
       this.controlled = { ...this.controlled, tabId: addedTabId }
     }
     if (this.active?.tabId === removedTabId) {
       this.active = { ...this.active, tabId: addedTabId }
     }
-    if (this.keptActiveTabId === removedTabId) this.keptActiveTabId = addedTabId
-    return this.bumpIfChanged(previousActive, previousControlled, previousKept) || sessionReplaced
+    return this.bumpIfChanged(previousActive, previousControlled) || sessionReplaced
   }
 
-  /** Apply a panel choice only if it still describes the visible revision. */
-  decide(decision: TabAffinityDecision, revision: number, sessionId?: string): boolean {
-    if (revision !== this.revision) return false
-    const currentStatus = this.status()
-    if (decision === 'ask-again') {
-      // Undo a pin in place. Dropping keptActiveTabId re-raises the prompt for
-      // the switch the pin was suppressing, so control stays user-confirmed.
-      if (!this.pinned) return false
-      this.pinned = false
-      this.keptActiveTabId = null
-      this.revision += 1
-      return true
-    }
-    if (decision === 'keep' || decision === 'keep-always') {
-      if (currentStatus !== 'handoff' || this.active === null) return false
-      this.keptActiveTabId = this.active.tabId
-      if (decision === 'keep-always') this.pinned = true
-      this.revision += 1
-      return true
-    }
-    if (this.active === null || (currentStatus !== 'background' && currentStatus !== 'lost' && currentStatus !== 'handoff')) {
-      return false
-    }
+  /**
+   * Move control to the active tab on the user's explicit request.
+   *
+   * Applies only while the revision still describes what the panel showed and
+   * the active page is followable; a refusal changes nothing.
+   * @param revision - state revision the panel decided on.
+   * @param sessionId - session whose binding follows, when the panel has one.
+   * @returns the outcome; only `followed` changed the binding.
+   */
+  follow(revision: number, sessionId?: string): TabFollowOutcome {
+    if (revision !== this.revision) return 'stale'
+    const status = this.status()
+    if (this.active === null || (status !== 'background' && status !== 'lost')) return 'unavailable'
+    if (!isFollowableUrl(this.active.url)) return 'not-followable'
     this.controlled = { ...this.active }
-    this.keptActiveTabId = null
-    this.pinned = false
     this.hasBound = true
     this.lost = false
     this.claimTab(this.active.tabId, 'followed')
@@ -498,7 +416,7 @@ export class TabAffinityController {
       this.sessionTabs.set(sessionId, { ...this.active })
     }
     this.revision += 1
-    return true
+    return 'followed'
   }
 
   /** Resolve whether a tool may run and, if so, which tab owns it. */
@@ -510,7 +428,6 @@ export class TabAffinityController {
     switch (this.status()) {
       case 'unbound': return { kind: 'initial' }
       case 'lost': return { kind: 'lost' }
-      case 'handoff': return { kind: 'handoff' }
       case 'following':
       case 'background':
         return { kind: 'target', tab: { ...this.controlled! } }
@@ -536,22 +453,15 @@ export class TabAffinityController {
 
   private status(): TabAffinityStatus {
     if (this.controlled === null) return this.lost ? 'lost' : 'unbound'
-    if (this.active?.tabId === this.controlled.tabId) return 'following'
-    // A tab inside this task's dedicated group is already part of the task, so
-    // the user moving there is not a handoff decision.
-    if (this.scopedGroupId !== null && this.active?.groupId === this.scopedGroupId) return 'background'
-    if (this.active !== null && !this.pinned && this.keptActiveTabId !== this.active.tabId) return 'handoff'
-    return 'background'
+    return this.active?.tabId === this.controlled.tabId ? 'following' : 'background'
   }
 
   private bumpIfChanged(
     previousActive: AffinityTab | null,
     previousControlled: AffinityTab | null,
-    previousKept: number | null,
   ): boolean {
     const changed = !sameTab(previousActive, this.active)
       || !sameTab(previousControlled, this.controlled)
-      || previousKept !== this.keptActiveTabId
     if (changed) this.revision += 1
     return changed
   }

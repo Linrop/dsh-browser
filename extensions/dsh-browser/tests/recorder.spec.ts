@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest'
 import {
   base64ByteLength,
   DEFAULT_RECORDING_LIMITS,
+  playbackDelays,
   RecordingBuffer,
   recordingStatus,
   type RecordingFrameInput,
@@ -144,5 +145,26 @@ describe('recording status', () => {
       clearedAt: 1_700_000_000_000,
       filename: 'dsh-recording-2026-11-04T00-00-00-000Z.gif',
     })
+  })
+})
+
+describe('playback delays', () => {
+  it('shows each frame until the next capture and holds the last one', () => {
+    const time = clock()
+    const buffer = new RecordingBuffer({}, time.now)
+    buffer.push(frame('a'), time.now())
+    time.advance(120)
+    buffer.push(frame('b'), time.now())
+    time.advance(480)
+    buffer.push(frame('c'), time.now())
+
+    expect(playbackDelays(buffer.frames(), 1_000)).toEqual([120, 480, 1_000])
+  })
+
+  it('gives a single frame the final hold and an empty recording no delays', () => {
+    const buffer = new RecordingBuffer()
+    expect(playbackDelays(buffer.frames(), 700)).toEqual([])
+    buffer.push(frame('only'))
+    expect(playbackDelays(buffer.frames(), 700)).toEqual([700])
   })
 })

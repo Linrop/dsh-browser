@@ -123,7 +123,7 @@ describe('background tab-affinity rebind protocol', () => {
     const { onMessage, postMessage, query } = await connectPanelForTest()
     query.mockResolvedValue([tab(2)])
 
-    onMessage.emit({ type: 'tab-affinity.rebind', id: 'rebind-1' })
+    onMessage.emit({ type: 'tab-affinity.rebind', id: 'rebind-1', tabId: 2 })
 
     await vi.waitFor(() => {
       expect(postMessage).toHaveBeenCalledWith({ type: 'tab-affinity.rebind.result', id: 'rebind-1', ok: true })
@@ -142,14 +142,14 @@ describe('background tab-affinity rebind protocol', () => {
 
   it('reports an active-tab query failure and leaves the existing binding unchanged', async () => {
     const { onMessage, postMessage, query } = await connectPanelForTest()
-    onMessage.emit({ type: 'tab-affinity.rebind', id: 'initial-bind' })
+    onMessage.emit({ type: 'tab-affinity.rebind', id: 'initial-bind', tabId: 1 })
     await vi.waitFor(() => {
       expect(postMessage).toHaveBeenCalledWith({ type: 'tab-affinity.rebind.result', id: 'initial-bind', ok: true })
     })
     postMessage.mockClear()
     query.mockRejectedValue(new Error('query failed'))
 
-    onMessage.emit({ type: 'tab-affinity.rebind', id: 'failed-rebind' })
+    onMessage.emit({ type: 'tab-affinity.rebind', id: 'failed-rebind', tabId: 2 })
 
     await vi.waitFor(() => {
       expect(postMessage).toHaveBeenCalledWith(expect.objectContaining({
@@ -170,7 +170,7 @@ describe('background tab-affinity rebind protocol', () => {
 
   it('owns the deadline in the background and ignores a query that resolves after timeout', async () => {
     const { onMessage, postMessage, query } = await connectPanelForTest()
-    onMessage.emit({ type: 'tab-affinity.rebind', id: 'initial-bind' })
+    onMessage.emit({ type: 'tab-affinity.rebind', id: 'initial-bind', tabId: 1 })
     await vi.waitFor(() => {
       expect(postMessage).toHaveBeenCalledWith({ type: 'tab-affinity.rebind.result', id: 'initial-bind', ok: true })
     })
@@ -181,7 +181,7 @@ describe('background tab-affinity rebind protocol', () => {
       finishQuery = resolve
     }))
     vi.useFakeTimers()
-    onMessage.emit({ type: 'tab-affinity.rebind', id: 'slow-rebind' })
+    onMessage.emit({ type: 'tab-affinity.rebind', id: 'slow-rebind', tabId: 2 })
     await vi.advanceTimersByTimeAsync(10_000)
 
     expect(postMessage).toHaveBeenCalledWith(expect.objectContaining({
@@ -206,7 +206,7 @@ describe('background tab-affinity rebind protocol', () => {
 
   it('cancels an in-flight rebind when its panel disconnects', async () => {
     const { onDisconnect, onMessage, postMessage, query } = await connectPanelForTest()
-    onMessage.emit({ type: 'tab-affinity.rebind', id: 'initial-bind' })
+    onMessage.emit({ type: 'tab-affinity.rebind', id: 'initial-bind', tabId: 1 })
     await vi.waitFor(() => {
       expect(postMessage).toHaveBeenCalledWith({ type: 'tab-affinity.rebind.result', id: 'initial-bind', ok: true })
     })
@@ -216,7 +216,7 @@ describe('background tab-affinity rebind protocol', () => {
     query.mockImplementationOnce(async () => await new Promise<chrome.tabs.Tab[]>((resolve) => {
       finishQuery = resolve
     }))
-    onMessage.emit({ type: 'tab-affinity.rebind', id: 'disconnected-rebind' })
+    onMessage.emit({ type: 'tab-affinity.rebind', id: 'disconnected-rebind', tabId: 2 })
     await vi.waitFor(() => { expect(query).toHaveBeenCalledTimes(4) })
     onDisconnect.emit()
     finishQuery([tab(2)])

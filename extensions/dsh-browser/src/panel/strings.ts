@@ -28,25 +28,19 @@ export interface PanelCopy {
     labels: Record<string, string>
     overflow: (shown: string[], total: number) => string
   }
-  tabHandoff: {
-    eyebrow: string
-    assistant: string
-    you: string
+  tabTarget: {
     unknownTab: string
-    closedTab: string
-    questionTitle: string
-    questionBody: (controlled: string, active: string) => string
-    keep: string
-    keepAlways: string
-    follow: string
-    backgroundTitle: (controlled: string) => string
-    backgroundBody: (active: string) => string
-    pinnedBody: (active: string) => string
-    askAgain: string
-    followCurrent: string
-    lostTitle: string
-    lostBody: string
-    useCurrent: string
+    workingIn: (controlled: string) => string
+    closed: string
+    switchToIt: string
+    switchToItTitle: string
+    useThisPage: string
+    useThisPageTitle: string
+    thisPage: string
+    noPage: string
+    chipTitle: (page: string) => string
+    chipToggleTitle: (page: string) => string
+    noUsablePage: string
   }
   question: {
     eyebrow: string
@@ -226,6 +220,8 @@ export interface PanelCopy {
     dismissError: string
     record: string
     recordStop: string
+    recordDiscard: string
+    recordDiscardTitle: string
     recordingActive: string
     recordingExporting: string
     recordingFrames: (frames: number, dropped: number) => string
@@ -311,25 +307,19 @@ const EN: PanelCopy = {
     },
     overflow: (shown, total) => `${shown.join(' → ')} → ${total - shown.length} more`,
   },
-  tabHandoff: {
-    eyebrow: 'Page handoff',
-    assistant: 'Assistant',
-    you: 'You',
+  tabTarget: {
     unknownTab: 'Untitled tab',
-    closedTab: 'Closed tab',
-    questionTitle: 'Follow your current page?',
-    questionBody: (controlled, active) => `It is still bound to “${controlled}”, while you moved to “${active}”. Browser actions are paused until you choose.`,
-    keep: 'Stay on original',
-    keepAlways: 'Stay & stop asking',
-    follow: 'Follow current page',
-    backgroundTitle: () => 'Assistant stays on the original page',
-    backgroundBody: (active) => `You are viewing “${active}”. Future browser actions still run on the original page.`,
-    pinnedBody: (active) => `You are viewing “${active}”. Future browser actions still run on the original page, and switching tabs will not ask again.`,
-    askAgain: 'Ask on tab switch',
-    followCurrent: 'Follow current page',
-    lostTitle: 'The controlled tab was closed',
-    lostBody: 'Browser actions are paused to avoid operating the wrong page.',
-    useCurrent: 'Use current page',
+    workingIn: (controlled) => `Assistant is working in: ${controlled}`,
+    closed: 'The page the assistant was using was closed',
+    switchToIt: 'Switch to it',
+    switchToItTitle: 'Show the page the assistant is working in',
+    useThisPage: 'Use this page',
+    useThisPageTitle: 'Have the assistant continue on the page you are viewing',
+    thisPage: 'This page',
+    noPage: 'No usable page',
+    chipTitle: (page) => `The next message acts on: ${page}`,
+    chipToggleTitle: (page) => `The next message acts on: ${page}. Click to switch between this page and the assistant’s previous page.`,
+    noUsablePage: 'The page the assistant was using was closed, and it cannot work on the current page. Open a web page, then send again.',
   },
   question: {
     eyebrow: 'Waiting for your answer',
@@ -509,6 +499,8 @@ const EN: PanelCopy = {
     dismissError: 'Dismiss the error',
     record: 'Record this tab as a GIF',
     recordStop: 'Stop and download the recording',
+    recordDiscard: 'Discard',
+    recordDiscardTitle: 'Discard the recording without saving it',
     recordingActive: 'Recording',
     recordingExporting: 'Encoding the GIF…',
     recordingFrames: (frames, dropped) => dropped === 0
@@ -604,25 +596,19 @@ const ZH: PanelCopy = {
     },
     overflow: (shown, total) => `${shown.join(' → ')} 等${total}个工具`,
   },
-  tabHandoff: {
-    eyebrow: '页面交接',
-    assistant: '助手',
-    you: '你',
+  tabTarget: {
     unknownTab: '未命名标签页',
-    closedTab: '已关闭的标签页',
-    questionTitle: '助手要跟随当前页面吗？',
-    questionBody: (controlled, active) => `助手仍绑定“${controlled}”，你刚切到“${active}”。选择前，浏览器操作会暂停。`,
-    keep: '留在原页面',
-    keepAlways: '留在原页面并不再询问',
-    follow: '跟随当前页面',
-    backgroundTitle: () => '助手仍在原页面',
-    backgroundBody: (active) => `你正在查看“${active}”，后续浏览器操作仍会在原页面执行。`,
-    pinnedBody: (active) => `你正在查看“${active}”，后续浏览器操作仍会在原页面执行；切换标签页时不会再询问。`,
-    askAgain: '切换标签页时重新询问',
-    followCurrent: '改为跟随当前页',
-    lostTitle: '受控标签页已关闭',
-    lostBody: '为避免操作错页，浏览器操作已暂停。',
-    useCurrent: '使用当前页面',
+    workingIn: (controlled) => `助手正在此页面工作：${controlled}`,
+    closed: '助手使用的页面已关闭',
+    switchToIt: '切换过去',
+    switchToItTitle: '显示助手正在工作的页面',
+    useThisPage: '使用此页面',
+    useThisPageTitle: '让助手改在你正在查看的页面上继续',
+    thisPage: '当前页面',
+    noPage: '无可用页面',
+    chipTitle: (page) => `下一条消息将作用于：${page}`,
+    chipToggleTitle: (page) => `下一条消息将作用于：${page}。点击可在当前页面与助手之前的页面间切换。`,
+    noUsablePage: '助手使用的页面已关闭，且无法在当前页面上工作。请打开一个网页后再发送。',
   },
   question: {
     eyebrow: '等待你的回答',
@@ -802,6 +788,8 @@ const ZH: PanelCopy = {
     dismissError: '关闭错误提示',
     record: '录制当前标签页并导出 GIF',
     recordStop: '停止录制并下载',
+    recordDiscard: '放弃',
+    recordDiscardTitle: '放弃本次录制，不保存',
     recordingActive: '录制中',
     recordingExporting: '正在编码 GIF…',
     recordingFrames: (frames, dropped) => dropped === 0

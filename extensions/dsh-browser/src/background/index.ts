@@ -12,8 +12,8 @@
  *   panel → bg: { type: 'settings', id, settings: Partial<Settings> }
  *   panel → bg: { type: 'session.active', sessionId }
  *   panel → bg: { type: 'approval.response', id, decision }
- *   panel → bg: { type: 'tab-affinity.response', revision, decision, sessionId }
- *   panel → bg: { type: 'tab-affinity.rebind', id }
+ *   panel → bg: { type: 'tab-affinity.response', id, revision, decision, sessionId }
+ *   panel → bg: { type: 'tab-affinity.rebind', id, tabId, sessionId? }
  *   panel → bg: { type: 'panel.window', windowId }
  *   panel → bg: { type: 'selection.clear', selection? }
  *   panel → bg: { type: 'request-status' }
@@ -27,6 +27,7 @@
  *   bg → panel: { type: 'session.resume-hint', sessionId }
  *   bg → panel: { type: 'selection', selection }
  *   bg → panel: { type: 'tab-affinity', state }
+ *   bg → panel: { type: 'tab-affinity.response.result', id, ok, error? }
  *   bg → panel: { type: 'tab-affinity.rebind.result', id, ok, error? }
  *
  * @module
@@ -61,7 +62,8 @@ import {
 import { getUiLocale } from '../i18n.ts'
 import {
   OFFSCREEN_GIF_MESSAGE,
-  OFFSCREEN_GIF_SWEPT_MESSAGE,
+  OFFSCREEN_GIF_REVOKE_MESSAGE,
+  playbackDelays,
   RecordingBuffer,
   recordingStatus,
   type RecordingStatus,
@@ -96,9 +98,9 @@ import { isCrossOriginPrompt } from './authorization.ts'
 import { TransientEventCache } from './transient-events.ts'
 import {
   TabAffinityController,
+  isFollowableUrl,
   isTabAffinityDecision,
   type AffinityTab,
-  type TabAffinityDecision,
 } from './tab-affinity.ts'
 import { bindOpenedTabAffinity } from './open-tab-binding.ts'
 import { FocusedWindowTracker } from './focused-window.ts'
@@ -200,7 +202,7 @@ const STORAGE_KEY = 'dshSettings'
 const TAB_AFFINITY_STORAGE_KEY = 'dshTabAffinity'
 
 type StoredTabAffinity =
-  | { controlledTabId: number; keptActiveTabId?: number; pinned?: true; sessionTabs?: Record<string, AffinityTab>; focusedSessionId?: string }
+  | { controlledTabId: number; sessionTabs?: Record<string, AffinityTab>; focusedSessionId?: string }
   | { lost: true; sessionTabs?: Record<string, AffinityTab>; focusedSessionId?: string }
 
 let settings: Settings = { ...SETTINGS_DEFAULTS }
@@ -263,7 +265,10 @@ const activeFollowRefreshes = new Map<string, ActiveFollowRefresh>()
 const TAB_AFFINITY_REBIND_TIMEOUT_MS = 10_000
 
 class TabAffinityRebindError extends Error {
-  constructor(readonly code: 'no-active-tab' | 'timeout' | 'cancelled', message: string) {
+  constructor(
+    readonly code: 'no-active-tab' | 'not-followable' | 'stale' | 'timeout' | 'cancelled',
+    message: string,
+  ) {
     super(message)
     this.name = 'TabAffinityRebindError'
   }
@@ -425,17 +430,16 @@ function noteToolActivity(): void {
 /**
  * Whether the service worker still needs the offscreen heartbeat.
  * @returns true only while a panel, a recording, an in-flight call, the recent
- *   activity window, or a just-finished export needs the worker awake.
+ *   activity window, or an unsettled recording download needs the worker awake.
  */
 export function keepAliveWanted(): boolean {
   // The recording encoder lives in the same document, so a recording needs it
   // regardless of the keepalive toggle; `keepAliveEnabled` only controls the
   // worker-warming lease, never the encoder.
   if (recording !== null) return true
-  // A just-exported recording keeps its blob URL alive for the download; the
-  // document that owns it must survive until that grace period ends.
-  const clearedAt = lastRecordingOutcome.clearedAt
-  if (clearedAt !== undefined && Date.now() - clearedAt < RECORDING_BLOB_GRACE_MS) return true
+  // The document owns the blob URL of an exported recording and must survive
+  // until that download settles.
+  if (pendingRecordingDownloads.size > 0) return true
   if (!settings.keepAliveEnabled) return false
   if (panelPorts.size > 0) return true
   if (activeToolCalls.size > 0) return true
@@ -446,8 +450,8 @@ export function keepAliveWanted(): boolean {
   return lastToolActivityAt > 0 && Date.now() - lastToolActivityAt < KEEPALIVE_IDLE_MS
 }
 
-/** How long an exported recording's blob URL needs its offscreen document. */
-const RECORDING_BLOB_GRACE_MS = 120_000
+/** Longest an exported recording's blob URL is kept for a download that never reports an end state. */
+export const RECORDING_BLOB_GRACE_MS = 120_000
 
 /** Periodic lease re-evaluation while the heartbeat document exists. */
 let keepaliveSweep: ReturnType<typeof setInterval> | undefined
@@ -514,6 +518,28 @@ interface RecordingState {
   timer: ReturnType<typeof setInterval>
   lastCaptureAt: number
   exporting: boolean
+  /** Last export failure; stays until the next stop, a discard, or a new recording. */
+  error?: string
+}
+
+/** One started GIF download whose blob URL is still live in the offscreen document. */
+interface PendingRecordingDownload {
+  url: string
+  /** Fallback release for a download that never reports an end state. */
+  timer: ReturnType<typeof setTimeout>
+}
+
+/** Started recording downloads by `chrome.downloads` id. */
+const pendingRecordingDownloads = new Map<number, PendingRecordingDownload>()
+
+/** `chrome.downloads`; absent on targets without the permission (Firefox). */
+function downloadsApi(): typeof chrome.downloads | undefined {
+  return (chrome as { downloads?: typeof chrome.downloads }).downloads
+}
+
+/** Whether this browser can encode a recording offscreen and download it. */
+function recordingExportAvailable(): boolean {
+  return chrome.offscreen !== undefined && downloadsApi() !== undefined
 }
 
 /** Active recording, or null when no recording is running. */
@@ -531,13 +557,26 @@ export function currentRecordingStatus(): RecordingStatus {
   return state.exporting ? { ...status, exporting: true } : status
 }
 
-/** Push the current recording state to every panel. */
-function broadcastRecording(error?: string): void {
-  const payload = {
+/**
+ * Panel message for the current recording state.
+ * @param error - a one-off failure; defaults to the active recording's kept export failure.
+ * @returns the `recording` port message.
+ */
+function recordingMessage(error: string | undefined = recording?.error): {
+  type: 'recording'
+  status: RecordingStatus
+  error?: string
+} {
+  return {
     type: 'recording',
     status: currentRecordingStatus(),
     ...(error === undefined ? {} : { error }),
   }
+}
+
+/** Push the current recording state to every panel. */
+function broadcastRecording(error?: string): void {
+  const payload = recordingMessage(error)
   for (const port of panelPorts) {
     try { port.postMessage(payload) } catch { /* port already closed */ }
   }
@@ -614,6 +653,12 @@ function startRecording(windowId: number): void {
     broadcastRecording()
     return
   }
+  if (!recordingExportAvailable()) {
+    broadcastRecording(getUiLocale() === 'zh'
+      ? '此浏览器不支持将录制导出为 GIF'
+      : 'This browser cannot export a recording as a GIF')
+    return
+  }
   lastRecordingOutcome = {}
   const state: RecordingState = {
     buffer: new RecordingBuffer(),
@@ -645,13 +690,68 @@ function clearRecording(): void {
   broadcastRecording()
 }
 
+/**
+ * Release the blob URL of one encoded recording.
+ *
+ * The offscreen document owns the URL; when it is already gone the blob went
+ * with it, so a failed message still counts as swept.
+ * @param url - blob URL from the offscreen encode reply.
+ */
+async function releaseRecordingBlob(url: string): Promise<void> {
+  await Promise.resolve(chrome.runtime.sendMessage({ type: OFFSCREEN_GIF_REVOKE_MESSAGE, url })).catch(() => {
+    /* The document closed with its blobs. */
+  })
+  bumpEvent('artifact.swept')
+  broadcastDiagnostics()
+  void syncOffscreenKeepAlive()
+}
+
+/** Stop tracking one recording download and release its blob URL. */
+function settleRecordingDownload(downloadId: number): void {
+  const pending = pendingRecordingDownloads.get(downloadId)
+  if (pending === undefined) return
+  pendingRecordingDownloads.delete(downloadId)
+  clearTimeout(pending.timer)
+  void releaseRecordingBlob(pending.url)
+}
+
+/**
+ * Hand one encoded recording to the browser's downloader.
+ *
+ * The blob URL stays live until the download completes, is interrupted, or
+ * {@link RECORDING_BLOB_GRACE_MS} passes; a download that cannot start
+ * releases it at once.
+ * @param url - blob URL from the offscreen encode reply.
+ * @param filename - suggested file name.
+ */
+async function startRecordingDownload(url: string, filename: string): Promise<void> {
+  let downloadId: number | undefined
+  try {
+    downloadId = await downloadsApi()?.download({ url, filename, saveAs: false })
+  } catch (cause) {
+    void releaseRecordingBlob(url)
+    throw cause
+  }
+  if (typeof downloadId !== 'number') {
+    void releaseRecordingBlob(url)
+    throw new Error(getUiLocale() === 'zh' ? '无法开始下载 GIF' : 'The GIF download could not start')
+  }
+  const id = downloadId
+  pendingRecordingDownloads.set(id, {
+    url,
+    timer: setTimeout(() => { settleRecordingDownload(id) }, RECORDING_BLOB_GRACE_MS),
+  })
+}
+
 /** Encode the captured frames offscreen and download the GIF. */
 async function exportRecording(): Promise<void> {
   const state = recording
   if (state === null || state.exporting) return
+  delete state.error
   const frames = state.buffer.frames()
   if (frames.length === 0) {
-    broadcastRecording(getUiLocale() === 'zh' ? '还没有录制到画面' : 'Nothing has been recorded yet')
+    state.error = getUiLocale() === 'zh' ? '还没有录制到画面' : 'Nothing has been recorded yet'
+    broadcastRecording()
     return
   }
   state.exporting = true
@@ -659,29 +759,40 @@ async function exportRecording(): Promise<void> {
   broadcastRecording()
   try {
     await syncOffscreenKeepAlive()
+    const delays = playbackDelays(frames, RECORDING_CAPTURE_INTERVAL_MS)
     const reply = await chrome.runtime.sendMessage({
       type: OFFSCREEN_GIF_MESSAGE,
-      frames: frames.map((frame) => ({ base64: frame.base64, delayMs: frame.delay })),
-    }) as { ok?: unknown; filename?: unknown; error?: unknown } | undefined
-    if (reply?.ok !== true) {
-      throw new Error(typeof reply?.error === 'string' ? reply.error : 'The GIF could not be written')
+      frames: frames.map((frame, index) => ({ base64: frame.base64, delayMs: delays[index] })),
+    }) as { ok?: unknown; url?: unknown; filename?: unknown; error?: unknown } | undefined
+    if (reply?.ok !== true || typeof reply.url !== 'string' || typeof reply.filename !== 'string') {
+      throw new Error(typeof reply?.error === 'string'
+        ? reply.error
+        : getUiLocale() === 'zh' ? '无法生成 GIF' : 'The GIF could not be written')
     }
+    if (recording !== state) {
+      // Discarded while encoding: nothing is downloaded.
+      void releaseRecordingBlob(reply.url)
+      return
+    }
+    await startRecordingDownload(reply.url, reply.filename)
     bumpEvent('recording.exported')
-    lastRecordingOutcome = {
-      clearedAt: Date.now(),
-      ...(typeof reply.filename === 'string' ? { filename: reply.filename } : {}),
+    if (recording === state) {
+      lastRecordingOutcome = { clearedAt: Date.now(), filename: reply.filename }
+      state.buffer.clear()
+      recording = null
+      bumpEvent('recording.cleared')
+      broadcastRecording()
     }
-    state.buffer.clear()
-    recording = null
-    bumpEvent('recording.cleared')
-    broadcastRecording()
   } catch (cause) {
+    if (recording !== state) return
     // Keep the frames so the user can retry after the cause is fixed.
     state.exporting = false
     state.timer = setInterval(() => { void captureRecordingFrame('timer') }, RECORDING_CAPTURE_INTERVAL_MS)
-    broadcastRecording(cause instanceof Error ? cause.message : String(cause))
+    state.error = cause instanceof Error ? cause.message : String(cause)
+    broadcastRecording()
   }
   broadcastDiagnostics()
+  void syncOffscreenKeepAlive()
 }
 
 function broadcastStatus(): void {
@@ -1290,7 +1401,6 @@ function summarizeTab(tab: chrome.tabs.Tab): AffinityTab | null {
     windowId: tab.windowId,
     title: tab.title ?? '',
     url: tab.url ?? '',
-    ...(tab.groupId === undefined ? {} : { groupId: tab.groupId }),
   }
 }
 
@@ -1303,10 +1413,6 @@ function storedAffinity(): StoredTabAffinity | null {
   if (state.controlled !== null) {
     return {
       controlledTabId: state.controlled.tabId,
-      ...(state.status === 'background' && state.active !== null
-        ? { keptActiveTabId: state.active.tabId }
-        : {}),
-      ...(state.pinned ? { pinned: true as const } : {}),
       ...(hasSessionTabs ? { sessionTabs } : {}),
       ...focus,
     }
@@ -1329,18 +1435,9 @@ function persistTabAffinity(): void {
   })
 }
 
+/** Record a user tab switch; running work keeps its controlled tab. */
 function observeActiveSummary(summary: AffinityTab): void {
-  const previousStatus = tabAffinity.snapshot().status
   if (!tabAffinity.observeActive(summary)) return
-  if (previousStatus !== 'handoff' && tabAffinity.snapshot().status === 'handoff') {
-    const focused = tabAffinity.focusedSession()
-    if (focused !== null) {
-      activeFollowRefreshes.get(focused)?.controller.abort()
-      cancelPendingApprovals(focused)
-    } else {
-      cancelPendingApprovals()
-    }
-  }
   persistTabAffinity()
   broadcastTabAffinity()
 }
@@ -1379,14 +1476,9 @@ async function restoreTabAffinity(): Promise<void> {
     const focusedSessionId = (candidate as { focusedSessionId?: unknown } | undefined)?.focusedSessionId
     const focus = typeof focusedSessionId === 'string' && focusedSessionId.trim() !== '' ? { focusedSessionId } : {}
     if (typeof controlledTabId === 'number' && Number.isInteger(controlledTabId) && controlledTabId >= 0) {
-      const keptActiveTabId = (candidate as { keptActiveTabId?: unknown }).keptActiveTabId
       const sessionTabs = (candidate as { sessionTabs?: Record<string, AffinityTab> }).sessionTabs
       record = {
         controlledTabId,
-        ...(typeof keptActiveTabId === 'number' && Number.isInteger(keptActiveTabId) && keptActiveTabId >= 0
-          ? { keptActiveTabId }
-          : {}),
-        ...((candidate as { pinned?: unknown }).pinned === true ? { pinned: true as const } : {}),
         ...(typeof sessionTabs === 'object' && sessionTabs !== null ? { sessionTabs } : {}),
         ...focus,
       }
@@ -1432,16 +1524,7 @@ async function restoreTabAffinity(): Promise<void> {
     tabAffinity.restoreLost()
   }
 
-  // Restore the pin before syncing the active tab: otherwise the sync would
-  // surface a handoff prompt for a switch the user already said not to ask about.
-  if (record !== null && 'pinned' in record && record.pinned === true) tabAffinity.restorePinned()
   await syncActiveTab()
-  if (record !== null && 'keptActiveTabId' in record) {
-    const state = tabAffinity.snapshot()
-    if (state.status === 'handoff' && state.active?.tabId === record.keptActiveTabId) {
-      tabAffinity.decide('keep', state.revision)
-    }
-  }
   persistTabAffinity()
   broadcastTabAffinity()
 }
@@ -1513,13 +1596,7 @@ async function ensureInitialTabBinding(sessionId?: string): Promise<boolean> {
   }
 }
 
-function affinityFailure(kind: 'handoff' | 'lost' | 'missing'): ToolAnswer {
-  if (kind === 'handoff') {
-    return {
-      ok: false,
-      error: { code: 'action-failed', message: 'The user switched tabs, so browser operations are paused. In the side panel, choose whether to keep the previous page or follow the current page.' },
-    }
-  }
+function affinityFailure(kind: 'lost' | 'missing'): ToolAnswer {
   if (kind === 'lost') {
     return {
       ok: false,
@@ -1529,12 +1606,11 @@ function affinityFailure(kind: 'handoff' | 'lost' | 'missing'): ToolAnswer {
   return { ok: false, error: { code: 'no-active-tab', message: 'No active tab is available for browser operations.' } }
 }
 
-/** Resolve one stable tab target without allowing a manual switch to drift it. */
+/** Resolve the controlled tab; a manual tab switch neither moves nor blocks it. */
 async function resolveToolTab(sessionId?: string): Promise<Pick<chrome.tabs.Tab, 'id' | 'url' | 'title' | 'windowId'> | ToolAnswer> {
   await affinityReady
   for (let attempt = 0; attempt < 3; attempt += 1) {
     const resolution = tabAffinity.resolveTarget(sessionId)
-    if (resolution.kind === 'handoff') return affinityFailure('handoff')
     if (resolution.kind === 'lost') return affinityFailure('lost')
     if (resolution.kind === 'initial') {
       if (!await ensureInitialTabBinding(sessionId)) return affinityFailure('missing')
@@ -1546,7 +1622,6 @@ async function resolveToolTab(sessionId?: string): Promise<Pick<chrome.tabs.Tab,
       if (summary === null) return affinityFailure('missing')
       if (tabAffinity.observeTab(summary)) broadcastTabAffinity()
       const current = tabAffinity.resolveTarget(sessionId)
-      if (current.kind === 'handoff') return affinityFailure('handoff')
       if (current.kind === 'lost') return affinityFailure('lost')
       if (current.kind === 'target' && current.tab.tabId === summary.tabId) return tab
     } catch {
@@ -1563,17 +1638,13 @@ async function resolveToolTab(sessionId?: string): Promise<Pick<chrome.tabs.Tab,
       return affinityFailure('lost')
     }
   }
-  return affinityFailure('handoff')
+  return affinityFailure('missing')
 }
 
-/**
- * Pick a window for browser_open_tab without requiring an already-controlled page.
- * Handoff still blocks: the user must finish the keep/follow choice first.
- */
+/** Pick a window for browser_open_tab without requiring an already-controlled page. */
 async function resolveOpenTabWindow(sessionId?: string): Promise<{ windowId: number } | ToolAnswer> {
   await affinityReady
   const resolution = tabAffinity.resolveTarget(sessionId)
-  if (resolution.kind === 'handoff') return affinityFailure('handoff')
   if (resolution.kind === 'target') {
     try {
       const tab = await chrome.tabs.get(resolution.tab.tabId)
@@ -1695,6 +1766,22 @@ async function refreshFollowedPage(sessionId: string, tabId: number): Promise<vo
   }
 }
 
+/** Make the session's next prompt wait for a page-context refresh in flight. */
+function trackSessionSnapshotRefresh(sessionId: string | undefined, refresh: Promise<void>): void {
+  if (sessionId === undefined) return
+  sessionSnapshotRefreshes.set(sessionId, refresh)
+  void refresh.finally(() => {
+    if (sessionSnapshotRefreshes.get(sessionId) === refresh) sessionSnapshotRefreshes.delete(sessionId)
+  })
+}
+
+function affinityErrorPayload(error: unknown): { code: string; message: string } {
+  return {
+    code: error instanceof TabAffinityRebindError ? error.code : 'no-active-tab',
+    message: error instanceof Error ? error.message : String(error),
+  }
+}
+
 async function refreshSessionSnapshot(sessionId: string): Promise<void> {
   await affinityReady
   const target = await resolveToolTab(sessionId)
@@ -1719,48 +1806,64 @@ async function ensureGroupScope(sessionId: string, tabId: number): Promise<void>
   } catch {
     return
   }
-  // The user's own group is never touched; ownership already stops the prompt
-  // for this tab, so only the group scope is skipped here.
+  // The user's own group is never touched.
   if (tab.groupId !== undefined && tab.groupId !== -1) return
   const members = [...new Set([...tabAffinity.ownedTabIds(), tabId])]
   try {
     const groupId = await chrome.tabs.group({ tabIds: members })
     await groups.update(groupId, { title: `DSH · ${sessionId.slice(0, 6)}` })
-    if (tabAffinity.setGroupScope(groupId)) broadcastTabAffinity()
   } catch {
-    // Grouping is an optimization for fewer prompts; failing leaves the ask path.
+    // Grouping only makes the task's tabs visible; the binding works without it.
   }
 }
 
-async function resolveTabAffinityResponse(response: {
-  revision: number
-  decision: TabAffinityDecision
-  sessionId: unknown
-}): Promise<void> {
+function notFollowableError(): TabAffinityRebindError {
+  return new TabAffinityRebindError('not-followable', getUiLocale() === 'zh'
+    ? '当前页面无法由助手操作（仅支持网页和本地文件），标签页绑定保持不变'
+    : 'The assistant cannot work on this page (only web pages and local files are supported); the tab binding was left unchanged')
+}
+
+function staleAffinityError(): TabAffinityRebindError {
+  return new TabAffinityRebindError('stale', getUiLocale() === 'zh'
+    ? '标签页状态已变化，请重试'
+    : 'The tabs changed in the meantime. Try again.')
+}
+
+/**
+ * Apply the panel's "use this page" decision.
+ *
+ * Rejects without changing the binding when the decision is stale, there is
+ * nothing to follow, or the active page is not followable.
+ */
+async function followActiveTab(revision: number, sessionId?: string): Promise<void> {
   await affinityReady
   await syncActiveTab()
-  const sid = typeof response.sessionId === 'string' ? response.sessionId : undefined
-  const accepted = tabAffinity.decide(response.decision, response.revision, sid)
-  const controlled = accepted && response.decision === 'follow'
-    ? tabAffinity.snapshot().controlled
-    : null
-  if (controlled !== null) resetTabSnapshot(controlled.tabId)
-  if (accepted) {
-    persistTabAffinity()
-    if (controlled !== null && sid !== undefined) {
-      await pageSessionContexts.ready
-      pageSessionContexts.bind(sid, { id: controlled.tabId, ...controlled })
-      await ensureGroupScope(sid, controlled.tabId)
-    }
+  const outcome = tabAffinity.follow(revision, sessionId)
+  if (outcome !== 'followed') {
+    // A stale decision may have raced a state change the panel has not seen.
+    broadcastTabAffinity()
+    if (outcome === 'not-followable') throw notFollowableError()
+    throw staleAffinityError()
+  }
+  // Prompts for the previous page close; their tool calls end as cancelled.
+  if (sessionId !== undefined) cancelPendingApprovals(sessionId)
+  const controlled = tabAffinity.snapshot().controlled!
+  resetTabSnapshot(controlled.tabId)
+  persistTabAffinity()
+  if (sessionId !== undefined) {
+    await pageSessionContexts.ready
+    pageSessionContexts.bind(sessionId, { id: controlled.tabId, ...controlled })
+    await ensureGroupScope(sessionId, controlled.tabId)
   }
   broadcastTabAffinity()
-  if (controlled !== null && typeof response.sessionId === 'string' && response.sessionId.trim() !== '') {
-    await refreshFollowedPage(response.sessionId, controlled.tabId)
-  }
+  if (sessionId !== undefined) await refreshFollowedPage(sessionId, controlled.tabId)
 }
 
-/** Move browser control to the current tab only after a fresh, valid query. */
-async function rebindTabAffinityToActive(signal: AbortSignal, sessionId?: string): Promise<void> {
+/**
+ * Move browser control to the current tab only after a fresh, valid query.
+ * Rejects as stale when the active tab is not the `expectedTabId` the panel named.
+ */
+async function rebindTabAffinityToActive(signal: AbortSignal, expectedTabId: number, sessionId?: string): Promise<void> {
   await abortable(Promise.all([affinityReady, pageSessionContexts.ready]).then(() => undefined), signal)
   const tab = await syncActiveTab(undefined, signal)
   throwIfRebindAborted(signal)
@@ -1771,10 +1874,13 @@ async function rebindTabAffinityToActive(signal: AbortSignal, sessionId?: string
       : 'The current tab could not be determined; the existing session and tab binding were left unchanged')
   }
 
+  if (summary.tabId !== expectedTabId) throw staleAffinityError()
+  if (!isFollowableUrl(summary.url)) throw notFollowableError()
+
   commitTabAffinityRebind(summary, sessionId)
 }
 
-/** Commit one explicit tab handoff and clear stale element references. */
+/** Commit one explicit rebind and clear stale element references. */
 function commitTabAffinityRebind(
   summary: AffinityTab,
   sessionId?: string,
@@ -2180,14 +2286,6 @@ chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) =>
     sendResponse({ ok: true, at })
     return
   }
-  if (type === OFFSCREEN_GIF_SWEPT_MESSAGE) {
-    // The downloaded recording's blob URL was released; the offscreen document
-    // has no tab, so this branch must also precede the tab-scoped handling.
-    bumpEvent('artifact.swept')
-    broadcastDiagnostics()
-    sendResponse({ ok: true })
-    return
-  }
   if (sender.tab?.id === undefined) return
   if (type === 'DSH_INSTRUMENT_EVENT') {
     // MAIN-world hook entries (debugger-unavailable fallback) arrive from the
@@ -2390,7 +2488,7 @@ chrome.runtime.onConnect.addListener((port) => {
         } else {
           panelActiveSessions.set(port, sid)
           if (session.isNew === true) {
-            const bind = Promise.all([affinityReady, pageSessionContexts.ready]).then(async () => {
+            trackSessionSnapshotRefresh(sid, Promise.all([affinityReady, pageSessionContexts.ready]).then(async () => {
               const tab = await syncActiveTab()
               const summary = tab === undefined ? null : summarizeTab(tab)
               if (summary === null) throw new Error('No active tab is available to bind this session')
@@ -2400,11 +2498,7 @@ chrome.runtime.onConnect.addListener((port) => {
               persistTabAffinity()
               broadcastTabAffinity()
               await refreshSessionSnapshot(sid)
-            }).catch(() => {})
-            sessionSnapshotRefreshes.set(sid, bind)
-            void bind.finally(() => {
-              if (sessionSnapshotRefreshes.get(sid) === bind) sessionSnapshotRefreshes.delete(sid)
-            })
+            }).catch(() => {}))
           } else if (tabAffinity.focusSession(sid)) {
             persistTabAffinity()
             broadcastTabAffinity()
@@ -2420,28 +2514,36 @@ chrome.runtime.onConnect.addListener((port) => {
         break
       }
       case 'tab-affinity.response': {
-        const response = message as { revision?: unknown; decision?: unknown; sessionId?: unknown }
-        if (typeof response.revision !== 'number' || !isTabAffinityDecision(response.decision)) break
-        const sid = typeof response.sessionId === 'string' ? response.sessionId : undefined
-        const decision = resolveTabAffinityResponse({
-          revision: response.revision,
-          decision: response.decision,
-          sessionId: response.sessionId,
-        }).catch(() => {})
-        if (response.decision === 'follow' && sid !== undefined) {
-          sessionSnapshotRefreshes.set(sid, decision)
-          void decision.finally(() => {
-            if (sessionSnapshotRefreshes.get(sid) === decision) sessionSnapshotRefreshes.delete(sid)
-          })
-        } else {
-          void decision
-        }
+        const response = message as { id?: unknown; revision?: unknown; decision?: unknown; sessionId?: unknown }
+        if (typeof response.id !== 'string' || typeof response.revision !== 'number'
+          || !isTabAffinityDecision(response.decision)) break
+        const requestId = response.id
+        const sid = validSessionId(response.sessionId)
+        const follow = followActiveTab(response.revision, sid)
+        // The next prompt of this session waits for the followed page's snapshot.
+        trackSessionSnapshotRefresh(sid, follow.catch(() => {}))
+        void follow.then(
+          () => {
+            try { port.postMessage({ type: 'tab-affinity.response.result', id: requestId, ok: true }) } catch { /* port closed */ }
+          },
+          (error: unknown) => {
+            try {
+              port.postMessage({
+                type: 'tab-affinity.response.result',
+                id: requestId,
+                ok: false,
+                error: affinityErrorPayload(error),
+              })
+            } catch { /* port closed */ }
+          },
+        )
         break
       }
       case 'tab-affinity.rebind': {
-        const request = message as { id?: unknown; sessionId?: unknown }
-        if (typeof request.id !== 'string') break
+        const request = message as { id?: unknown; tabId?: unknown; sessionId?: unknown }
+        if (typeof request.id !== 'string' || typeof request.tabId !== 'number') break
         const requestId = request.id
+        const expectedTabId = request.tabId
         const rebindSessionId = validSessionId(request.sessionId) ?? panelActiveSessions.get(port)
         if (tabAffinityRebinds.has(requestId)) break
         const controller = new AbortController()
@@ -2451,8 +2553,12 @@ chrome.runtime.onConnect.addListener((port) => {
             : 'Binding the current tab timed out. Try again.'))
         }, TAB_AFFINITY_REBIND_TIMEOUT_MS)
         tabAffinityRebinds.set(requestId, { controller, timer })
-        void rebindTabAffinityToActive(controller.signal, rebindSessionId).then(
+        void rebindTabAffinityToActive(controller.signal, expectedTabId, rebindSessionId).then(
           () => {
+            // The prompt the panel sends next must carry the newly bound page.
+            if (rebindSessionId !== undefined) {
+              trackSessionSnapshotRefresh(rebindSessionId, refreshSessionSnapshot(rebindSessionId).catch(() => {}))
+            }
             try { port.postMessage({ type: 'tab-affinity.rebind.result', id: requestId, ok: true }) } catch { /* port closed */ }
           },
           (error: unknown) => {
@@ -2461,10 +2567,7 @@ chrome.runtime.onConnect.addListener((port) => {
                 type: 'tab-affinity.rebind.result',
                 id: requestId,
                 ok: false,
-                error: {
-                  code: error instanceof TabAffinityRebindError ? error.code : 'no-active-tab',
-                  message: error instanceof Error ? error.message : String(error),
-                },
+                error: affinityErrorPayload(error),
               })
             } catch { /* port closed */ }
           },
@@ -2504,7 +2607,7 @@ chrome.runtime.onConnect.addListener((port) => {
       case 'request-status':
         try {
           port.postMessage({ type: 'status', state: bridge?.state ?? ('stopped' as BridgeState), caps })
-          port.postMessage({ type: 'recording', status: currentRecordingStatus() })
+          port.postMessage(recordingMessage())
           port.postMessage({ type: 'diagnostics', counts: eventCounters.snapshot() })
           port.postMessage({ type: 'tab-affinity', state: tabAffinity.snapshot() })
           const statusWindowId = panelWindows.get(port)
@@ -2573,8 +2676,8 @@ chrome.tabs.onActivated.addListener(({ tabId, windowId }) => {
   void affinityReady.then(() => {
     const activationRevision = focusedWindow.acceptActivation(windowId)
     if (activationRevision === null) return
-    // Mark the switch before awaiting metadata so an already-running trusted
-    // action cannot slip through the handoff boundary.
+    // Record the switch before awaiting metadata so the panel never shows the
+    // previous tab as active.
     observeActiveSummary({ tabId, windowId, title: '', url: '' })
     // A screencast only produces frames for the visible tab, so a switch must
     // either start the new controlled tab or report it as unavailable.
@@ -2650,10 +2753,17 @@ chrome.webNavigation.onCommitted.addListener(({ tabId, frameId, url, documentId 
   broadcastSelections(selections.clearTab(tabId, frameId))
 })
 
-// Ports are cleaned up by their own disconnect; only the window's quote is
-// left behind when the whole window goes away.
+// Ports are cleaned up by their own disconnect; the window's quote and a
+// recording of that window are left behind when the whole window goes away.
 chrome.windows.onRemoved.addListener((windowId) => {
   selections.clear(windowId)
+  if (recording?.windowId === windowId) clearRecording()
+})
+
+// A finished or failed download no longer needs its blob URL.
+downloadsApi()?.onChanged.addListener((delta) => {
+  const state = delta.state?.current
+  if (state === 'complete' || state === 'interrupted') settleRecordingDownload(delta.id)
 })
 
 chrome.windows.onFocusChanged.addListener((windowId) => {
