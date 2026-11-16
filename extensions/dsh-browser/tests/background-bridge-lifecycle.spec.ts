@@ -1332,7 +1332,7 @@ describe('recording export and discard', () => {
   }
 
   function recordingMessages(panel: ReturnType<typeof panelPort>): Array<{
-    status: { active: boolean; frames: number; exporting?: boolean; filename?: string; clearedAt?: number }
+    status: { active: boolean; frames: number; exporting?: boolean; filename?: string; clearedAt?: number; download?: string }
     error?: string
   }> {
     return panel.postMessage.mock.calls
@@ -1368,7 +1368,9 @@ describe('recording export and discard', () => {
       })
     })
     await vi.waitFor(() => {
-      expect(lastRecording(panel)?.status).toMatchObject({ active: false, frames: 0, filename: 'recording.gif' })
+      expect(lastRecording(panel)?.status).toMatchObject({
+        active: false, frames: 0, filename: 'recording.gif', download: 'pending',
+      })
     })
     expect(lastRecording(panel)?.error).toBeUndefined()
     // The blob lives in the offscreen document until the download settles.
@@ -1383,6 +1385,7 @@ describe('recording export and discard', () => {
     chromeMock.downloads.onChanged.emit({ id: 7, state: { current: 'complete' } })
     await vi.waitFor(() => { expect(chromeMock.runtime.sendMessage).toHaveBeenCalledWith(REVOKE) })
     await vi.waitFor(() => { expect(sweptCount(panel)).toBe(1) })
+    expect(lastRecording(panel)?.status.download).toBe('complete')
 
     // A repeated end state releases nothing twice.
     chromeMock.downloads.onChanged.emit({ id: 7, state: { current: 'complete' } })
@@ -1403,6 +1406,8 @@ describe('recording export and discard', () => {
 
     await vi.waitFor(() => { expect(chromeMock.runtime.sendMessage).toHaveBeenCalledWith(REVOKE) })
     await vi.waitFor(() => { expect(sweptCount(panel)).toBe(1) })
+    // A cancelled save dialog arrives as an interruption: the panel must not claim a file.
+    expect(lastRecording(panel)?.status.download).toBe('failed')
   })
 
   it('revokes the blob URL after the grace period when the download never reports an end state', async () => {

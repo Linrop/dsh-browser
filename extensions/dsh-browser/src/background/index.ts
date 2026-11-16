@@ -549,7 +549,9 @@ function recordingExportAvailable(): boolean {
 /** Active recording, or null when no recording is running. */
 let recording: RecordingState | null = null
 /** Outcome of the last recording, kept after its frames are released. */
-let lastRecordingOutcome: Pick<RecordingStatus, 'clearedAt' | 'filename'> = {}
+let lastRecordingOutcome: Pick<RecordingStatus, 'clearedAt' | 'filename' | 'download'> = {}
+/** Download id of the export {@link lastRecordingOutcome} describes. */
+let lastRecordingDownloadId: number | undefined
 
 /** Panel-facing recording state, including the last export outcome. */
 export function currentRecordingStatus(): RecordingStatus {
@@ -664,6 +666,7 @@ function startRecording(windowId: number): void {
     return
   }
   lastRecordingOutcome = {}
+  lastRecordingDownloadId = undefined
   const state: RecordingState = {
     buffer: new RecordingBuffer(),
     windowId,
@@ -727,8 +730,9 @@ function settleRecordingDownload(downloadId: number): void {
  * releases it at once.
  * @param url - blob URL from the offscreen encode reply.
  * @param filename - suggested file name.
+ * @returns the `chrome.downloads` id of the started download.
  */
-async function startRecordingDownload(url: string, filename: string): Promise<void> {
+async function startRecordingDownload(url: string, filename: string): Promise<number> {
   let downloadId: number | undefined
   try {
     downloadId = await downloadsApi()?.download({ url, filename, saveAs: false })
@@ -745,6 +749,7 @@ async function startRecordingDownload(url: string, filename: string): Promise<vo
     url,
     timer: setTimeout(() => { settleRecordingDownload(id) }, RECORDING_BLOB_GRACE_MS),
   })
+  return id
 }
 
 /** Encode the captured frames offscreen and download the GIF. */
@@ -778,10 +783,11 @@ async function exportRecording(): Promise<void> {
       void releaseRecordingBlob(reply.url)
       return
     }
-    await startRecordingDownload(reply.url, reply.filename)
+    const downloadId = await startRecordingDownload(reply.url, reply.filename)
     bumpEvent('recording.exported')
     if (recording === state) {
-      lastRecordingOutcome = { clearedAt: Date.now(), filename: reply.filename }
+      lastRecordingOutcome = { clearedAt: Date.now(), filename: reply.filename, download: 'pending' }
+      lastRecordingDownloadId = downloadId
       state.buffer.clear()
       recording = null
       bumpEvent('recording.cleared')
@@ -1008,7 +1014,11 @@ async function mergeOwnGroups(windowId: number): Promise<void> {
 async function labelWorkTabGroup(tabId: number): Promise<void> {
   if (settings.indicatorMode === 'off') return
   const tabs = chrome.tabs as typeof chrome.tabs & {
-    group?: (options: { tabIds: number[]; groupId?: number }) => Promise<number>
+    group?: (options: {
+      tabIds: number[]
+      groupId?: number
+      createProperties?: { windowId?: number }
+    }) => Promise<number>
   }
   const groups = chrome.tabGroups as typeof chrome.tabGroups | undefined
   if (tabs.group === undefined || groups === undefined || typeof groups.update !== 'function') return
@@ -1024,7 +1034,8 @@ async function labelWorkTabGroup(tabId: number): Promise<void> {
       // to group a lone tab would open a second group beside it.
       const existing = (await ownGroups(tab.windowId))[0]
       const created = existing === undefined
-        ? await tabs.group({ tabIds: [tabId] })
+        // Without a window Chrome creates the group in the focused window and moves the tab there.
+        ? await tabs.group({ tabIds: [tabId], createProperties: { windowId: tab.windowId } })
         : await tabs.group({ tabIds: [tabId], groupId: existing.id })
       groupId = typeof created === 'number' ? created : undefined
     }
@@ -2802,7 +2813,11 @@ chrome.windows.onRemoved.addListener((windowId) => {
 // A finished or failed download no longer needs its blob URL.
 downloadsApi()?.onChanged.addListener((delta) => {
   const state = delta.state?.current
-  if (state === 'complete' || state === 'interrupted') settleRecordingDownload(delta.id)
+  if (state !== 'complete' && state !== 'interrupted') return
+  settleRecordingDownload(delta.id)
+  if (delta.id !== lastRecordingDownloadId || lastRecordingOutcome.download !== 'pending') return
+  lastRecordingOutcome = { ...lastRecordingOutcome, download: state === 'complete' ? 'complete' : 'failed' }
+  broadcastRecording()
 })
 
 // Moving the controlled tab to another window changes whether it is visible.

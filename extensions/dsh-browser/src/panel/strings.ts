@@ -226,6 +226,8 @@ export interface PanelCopy {
     recordingExporting: string
     recordingFrames: (frames: number, dropped: number) => string
     recordingExported: (filename: string) => string
+    recordingSaving: (filename: string) => string
+    recordingNotSaved: string
     recordingCleared: string
     recordingFailed: (reason: string) => string
     liveView: {
@@ -510,6 +512,8 @@ const EN: PanelCopy = {
       ? `${frames} frame${frames === 1 ? '' : 's'} captured`
       : `${frames} frames captured · ${dropped} dropped to stay inside the limits`,
     recordingExported: (filename) => `Recording exported as ${filename}.`,
+    recordingSaving: (filename) => `Saving the recording as ${filename}…`,
+    recordingNotSaved: 'The recording was not saved: the download was cancelled or failed.',
     recordingCleared: 'Recording cleared.',
     recordingFailed: (reason) => `Recording failed: ${reason}`,
     liveView: {
@@ -802,6 +806,8 @@ const ZH: PanelCopy = {
       ? `已录制 ${frames} 帧`
       : `已录制 ${frames} 帧 · 因超出上限丢弃 ${dropped} 帧`,
     recordingExported: (filename) => `录制已导出为 ${filename}。`,
+    recordingSaving: (filename) => `正在将录制保存为 ${filename}…`,
+    recordingNotSaved: '录制未保存：下载被取消或失败。',
     recordingCleared: '录制已清除。',
     recordingFailed: (reason) => `录制失败：${reason}`,
     liveView: {

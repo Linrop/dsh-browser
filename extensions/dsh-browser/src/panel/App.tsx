@@ -1730,6 +1730,8 @@ const LIVE_VIEW_KEY = 'liveViewEnabled'
     if (recording.exporting === true) return copy.app.recordingExporting
     if (recording.active) return `${copy.app.recordingActive} · ${copy.app.recordingFrames(recording.frames, recording.dropped)}`
     if (recording.filename !== undefined) {
+      if (recording.download === 'pending') return copy.app.recordingSaving(recording.filename)
+      if (recording.download === 'failed') return `${copy.app.recordingNotSaved} ${copy.app.recordingCleared}`
       return `${copy.app.recordingExported(recording.filename)} ${copy.app.recordingCleared}`
     }
     if (recording.clearedAt !== undefined) return copy.app.recordingCleared

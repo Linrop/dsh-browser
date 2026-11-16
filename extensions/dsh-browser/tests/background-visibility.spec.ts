@@ -241,7 +241,8 @@ describe('visible work indicator', () => {
     })
     await vi.waitFor(() => { expect(socket.sent).toContainEqual(expect.objectContaining({ t: 'tool.result', id: 'call-2' })) })
 
-    expect(chromeMock.tabsGroup).toHaveBeenCalledWith({ tabIds: [1] })
+    // The group is created in the tab's own window, not the focused one.
+    expect(chromeMock.tabsGroup).toHaveBeenCalledWith({ tabIds: [1], createProperties: { windowId: 1 } })
     expect(chromeMock.tabGroupsUpdate).toHaveBeenCalledWith(41, { title: 'DSH', color: 'blue' })
     expect(indicatorStates(chromeMock)).toEqual(['pulsing', 'static'])
   })

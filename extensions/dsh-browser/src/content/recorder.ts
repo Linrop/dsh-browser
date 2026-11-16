@@ -74,8 +74,10 @@ export interface RecordingStatus extends RecordingStats {
   exporting?: boolean
   /** Set when an export finished and the frames were released. */
   clearedAt?: number
-  /** File name of the last completed export. */
+  /** File name of the last export handed to the downloader. */
   filename?: string
+  /** Whether the browser wrote that file; `failed` covers a cancelled save dialog. */
+  download?: 'pending' | 'complete' | 'failed'
 }
 
 interface StoredFrame {
@@ -205,7 +207,7 @@ export function playbackDelays(frames: readonly RecordingFrame[], finalHoldMs: n
 export function recordingStatus(
   active: boolean,
   stats: RecordingStats,
-  extra: Pick<RecordingStatus, 'clearedAt' | 'filename'> = {},
+  extra: Pick<RecordingStatus, 'clearedAt' | 'filename' | 'download'> = {},
 ): RecordingStatus {
   return { active, ...stats, ...extra }
 }
