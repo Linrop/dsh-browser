@@ -224,3 +224,50 @@ export function clipFromRegion(region: readonly [number, number, number, number]
   const [x0, y0, x1, y1] = region
   return { x: x0, y: y0, width: x1 - x0, height: y1 - y0 }
 }
+
+/** Limits for one live-view still: JPEG quality and the largest encoded frame. */
+export interface LiveStillRequest {
+  quality: number
+  maxWidth: number
+  maxHeight: number
+}
+
+/** One planned live-view still: protocol parameters plus the encoded pixel size. */
+export interface LiveStillPlan {
+  /** Parameters for `Page.captureScreenshot`. */
+  params: Record<string, unknown>
+  /** Encoded width in device pixels. */
+  width: number
+  /** Encoded height in device pixels. */
+  height: number
+  /** Clip scale the capture renders at; never above 1. */
+  scale: number
+}
+
+/**
+ * Plan one live-view still of the whole viewport, shrunk to fit the frame cap.
+ *
+ * The scale applies on top of the device pixel ratio, keeps the aspect ratio,
+ * and never enlarges a viewport that already fits.
+ * @param viewport - the page's CSS-pixel viewport, scroll offset, and DPR.
+ * @param request - JPEG quality and the largest encoded width and height.
+ * @returns the CDP parameters and the encoded pixel size.
+ */
+export function planLiveStill(viewport: ScreenshotViewport, request: LiveStillRequest): LiveStillPlan {
+  const dpr = Number.isFinite(viewport.dpr) && viewport.dpr > 0 ? viewport.dpr : 1
+  const width = Math.max(1, viewport.width)
+  const height = Math.max(1, viewport.height)
+  const scale = Math.min(1, request.maxWidth / (width * dpr), request.maxHeight / (height * dpr))
+  return {
+    params: {
+      format: 'jpeg',
+      quality: request.quality,
+      fromSurface: true,
+      captureBeyondViewport: false,
+      clip: { x: viewport.scrollX, y: viewport.scrollY, width, height, scale },
+    },
+    width: Math.max(1, Math.min(request.maxWidth, Math.round(width * dpr * scale))),
+    height: Math.max(1, Math.min(request.maxHeight, Math.round(height * dpr * scale))),
+    scale,
+  }
+}

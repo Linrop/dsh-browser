@@ -63,7 +63,8 @@ export function LiveViewToggle({
  *
  * A stale frame is never shown: the frame only renders while the background
  * reports the same tab as streaming, and the panel clears the picture as soon
- * as the tab changes or the stream stops.
+ * as the tab changes or the source stops. The header names the feature once
+ * and, at its other end, the source: a live stream or a background preview.
  * @param props - localized copy, the toggle state, the latest state, and the latest frame.
  * @returns the live-view section, or null while the toggle is off.
  */
@@ -107,10 +108,10 @@ export function LiveViewPanel({
           </button>
         )}
         <span className="live-view-status">{active.status === 'streaming'
-          ? copy.app.liveView.title
+          ? active.source === 'poll' ? copy.app.liveView.statusPoll : copy.app.liveView.statusStream
           : active.status === 'unavailable'
-            ? copy.app.liveView.unavailable
-            : copy.app.liveView.starting}</span>
+            ? copy.app.liveView.statusUnavailable
+            : copy.app.liveView.statusStarting}</span>
       </div>
       {currentFrame !== null
         ? (

@@ -233,7 +233,10 @@ export interface PanelCopy {
       disable: string
       title: string
       starting: string
-      unavailable: string
+      statusStream: string
+      statusPoll: string
+      statusStarting: string
+      statusUnavailable: string
       unavailableWithReason: (reason: string) => string
       focusTab: string
       retry: string
@@ -514,7 +517,10 @@ const EN: PanelCopy = {
       disable: 'Hide the live view',
       title: 'Live view',
       starting: 'Starting the live view…',
-      unavailable: 'Live view unavailable',
+      statusStream: 'Live',
+      statusPoll: 'Background preview · about 1 frame per second',
+      statusStarting: 'Starting…',
+      statusUnavailable: 'Unavailable',
       unavailableWithReason: (reason) => `Live view unavailable (${reason}).`,
       focusTab: 'Switch to this tab',
       retry: 'Retry',
@@ -803,7 +809,10 @@ const ZH: PanelCopy = {
       disable: '隐藏实时画面',
       title: '实时画面',
       starting: '正在启动实时画面…',
-      unavailable: '实时画面不可用',
+      statusStream: '实时',
+      statusPoll: '后台预览 · 约每秒 1 帧',
+      statusStarting: '启动中…',
+      statusUnavailable: '不可用',
       unavailableWithReason: (reason) => `实时画面不可用（${reason}）。`,
       focusTab: '切到这个标签页',
       retry: '重试',

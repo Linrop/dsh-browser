@@ -80,6 +80,10 @@ import {
   releaseTab,
   setDebuggerDetachSink,
   setScreencastFrameSink,
+  setScreencastVisibilitySink,
+  captureLiveStill,
+  releaseAttachment,
+  startLiveStills,
   startScreencast,
   stopScreencast,
 } from './cdp.ts'
@@ -214,7 +218,7 @@ let caps: BridgeCaps | null = null
 let bridge: BridgeClient | null = null
 let rpc: ReturnType<typeof createRpc> | null = null
 const panelPorts = new Set<chrome.runtime.Port>()
-/** Panels that turned their live view on; the stream runs while this is non-empty. */
+/** Panels that turned their live view on; a frame source runs while this is non-empty. */
 const liveViewPorts = new Set<chrome.runtime.Port>()
 const BRIDGE_KEEPALIVE_ALARM = 'bridge-keepalive'
 /** Invalidates an asynchronous discovery attempt when its panel lease ends. */
@@ -818,7 +822,7 @@ function broadcastLiveView(): void {
   }
 }
 
-/** Send one screencast frame to the panels that turned the live view on. */
+/** Send one live-view frame, from either source, to the panels that turned the live view on. */
 function broadcastLiveFrame(frame: LiveViewFrame): void {
   const payload = { type: 'live-frame', ...frame }
   for (const port of liveViewPorts) {
@@ -836,12 +840,19 @@ const liveView = new LiveViewController({
       return false
     }
   },
-  isTabActive: async (tabId: number): Promise<boolean> => {
+  isTabVisible: async (tabId: number): Promise<boolean> => {
+    let tab: chrome.tabs.Tab
     try {
-      const tab = await chrome.tabs.get(tabId)
-      return tab.active === true
+      tab = await chrome.tabs.get(tabId)
     } catch {
       return false
+    }
+    if (tab.active !== true) return false
+    try {
+      return (await chrome.windows.get(tab.windowId)).state !== 'minimized'
+    } catch {
+      // Without the window's state, the active tab counts as visible.
+      return true
     }
   },
   isTabDiscarded: async (tabId: number): Promise<boolean> => {
@@ -855,17 +866,30 @@ const liveView = new LiveViewController({
   startScreencast: (tabId, options) => startScreencast(tabId, options),
   stopScreencast: (tabId) => stopScreencast(tabId),
   ackFrame: (tabId, sessionId) => ackScreencastFrame(tabId, sessionId),
+  startStills: (tabId) => startLiveStills(tabId),
+  stopStills: (tabId) => { releaseAttachment(tabId) },
+  captureStill: (tabId, options) => captureLiveStill(tabId, options),
   onState: broadcastLiveView,
   onFrame: broadcastLiveFrame,
   viewport: () => ({ width: LIVE_VIEW_MAX_WIDTH, height: LIVE_VIEW_MAX_HEIGHT }),
+  now: () => Date.now(),
+  setTimer: (callback, delayMs) => setTimeout(callback, delayMs),
+  clearTimer: (handle) => { clearTimeout(handle as ReturnType<typeof setTimeout>) },
 })
 
 setScreencastFrameSink((tabId, params) => { liveView.handleFrame(tabId, params) })
+setScreencastVisibilitySink((tabId, visible) => { liveView.handleStreamVisibility(tabId, visible) })
 setDebuggerDetachSink((tabId) => { liveView.handleDetach(tabId) })
 
-/** Point the live view at the tab the affinity state currently controls. */
+/** True while the bridge is stopped: a stopped session shows no live view. */
+let liveViewBridgeStopped = false
+
+/**
+ * Point the live view at the tab the affinity state currently controls and
+ * re-read that tab's visibility. A stopped bridge has no live target.
+ */
 function syncLiveView(): void {
-  void liveView.setTarget(tabAffinity.snapshot().controlled?.tabId)
+  void liveView.setTarget(liveViewBridgeStopped ? undefined : tabAffinity.snapshot().controlled?.tabId)
 }
 
 // ---- Visible work: toolbar badge, tab group, in-page dot ----
@@ -2032,6 +2056,8 @@ function routeToolCall(call: ToolCall): void {
     ? undefined
     : { maxItems: caps.maxInteractiveItems, maxChars: caps.snapshotMaxChars }
   const sharePageContent = unrestrictedAccess ? 'auto' : settings.sharePageContent
+  /** Tab the call resolved to, for the live view's activity still. */
+  let toolTabId: number | undefined
   const managementDispatch = async (): Promise<ToolAnswer> => {
     await affinityReady
     const affinity = tabAffinity.snapshot()
@@ -2067,6 +2093,13 @@ function routeToolCall(call: ToolCall): void {
       },
     )
   }
+  /** Tell the live view that this call finished on its tab, whether it succeeded or threw. */
+  const noteLiveActivity = (): void => {
+    const liveTabId = toolTabId ?? (call.sessionId === undefined
+      ? tabAffinity.snapshot().controlled?.tabId
+      : tabAffinity.getSessionTab(call.sessionId)?.tabId)
+    if (liveTabId !== undefined) liveView.noteActivity(liveTabId)
+  }
   void (isTabManagementTool(call.name)
     ? managementDispatch()
     : call.name === 'browser_open_tab'
@@ -2083,9 +2116,10 @@ function routeToolCall(call: ToolCall): void {
           (tabId) => tabAffinity.allowsTarget(tabId, call.sessionId),
           commitAction,
         )))
-    : resolveToolTab(call.sessionId).then(async (target) => 'ok' in target
-      ? target
-      : withWorkVisibility(target.id, () => dispatchToolCall(
+    : resolveToolTab(call.sessionId).then(async (target) => {
+      if ('ok' in target) return target
+      toolTabId = target.id
+      return withWorkVisibility(target.id, () => dispatchToolCall(
           call,
           sharePageContent,
           budget,
@@ -2100,12 +2134,14 @@ function routeToolCall(call: ToolCall): void {
             commitAction,
             rollbackActionCommit,
           },
-        )))
+        ))
+    })
   ).then(
     async (answer) => {
       // Recording hook: captures are throttled inside captureRecordingFrame, so
       // a burst of tool calls only yields the frames it has budget for.
       if (recording !== null) void captureRecordingFrame(call.name)
+      noteLiveActivity()
       if (activeToolCalls.get(call.id) !== activeCall) return
       // A committed browser_open_tab already rebound affinity; prefer that
       // factual success over a generic cancel that would leave the model wrong.
@@ -2134,6 +2170,7 @@ function routeToolCall(call: ToolCall): void {
       }
     },
     (error: unknown) => {
+      noteLiveActivity()
       if (activeToolCalls.get(call.id) !== activeCall) return
       if (controller.signal.aborted) {
         if (activeToolCalls.get(call.id) === activeCall) {
@@ -2217,6 +2254,7 @@ async function startBridge(): Promise<void> {
   if (bridge === null) {
     const client = new BridgeClient({
       onStateChange: (state) => {
+        liveViewBridgeStopped = state === 'stopped'
         if (state !== 'connected') {
           cancelAllToolCalls()
           interactionResponses.failAll(responseMessages().disconnected)
@@ -2230,6 +2268,7 @@ async function startBridge(): Promise<void> {
           // A reconnect re-establishes the session; re-claim what it still controls.
           claimEstablishedBindings()
         }
+        syncLiveView()
         broadcastStatus()
         if (state === 'stopped') refreshPanelResumeHints()
         if (state === 'stopped' && panelPorts.size === 0) disarmBridgeKeepalive()
@@ -2674,14 +2713,14 @@ chrome.notifications.onClicked.addListener((notificationId) => {
 
 chrome.tabs.onActivated.addListener(({ tabId, windowId }) => {
   void affinityReady.then(() => {
+    // The live view streams a visible tab and polls a hidden one; an activation
+    // in any window, focused or not, may change the controlled tab's visibility.
+    syncLiveView()
     const activationRevision = focusedWindow.acceptActivation(windowId)
     if (activationRevision === null) return
     // Record the switch before awaiting metadata so the panel never shows the
     // previous tab as active.
     observeActiveSummary({ tabId, windowId, title: '', url: '' })
-    // A screencast only produces frames for the visible tab, so a switch must
-    // either start the new controlled tab or report it as unavailable.
-    syncLiveView()
     return chrome.tabs.get(tabId).then((tab) => {
       if (focusedWindow.isCurrent(activationRevision)) observeActiveTab(tab)
     }).catch(() => {})
@@ -2766,7 +2805,16 @@ downloadsApi()?.onChanged.addListener((delta) => {
   if (state === 'complete' || state === 'interrupted') settleRecordingDownload(delta.id)
 })
 
+// Moving the controlled tab to another window changes whether it is visible.
+chrome.tabs.onAttached?.addListener(() => { syncLiveView() })
+chrome.tabs.onDetached?.addListener(() => { syncLiveView() })
+// Chrome has no minimize event; a state change arrives as a bounds change.
+chrome.windows.onBoundsChanged?.addListener(() => { syncLiveView() })
+
 chrome.windows.onFocusChanged.addListener((windowId) => {
+  // Minimizing or restoring a window moves focus, which is the signal available
+  // on browsers without a bounds event.
+  syncLiveView()
   if (windowId === chrome.windows.WINDOW_ID_NONE) return
   focusedWindow.markFocused(windowId)
   void affinityReady.then(() => syncActiveTab(windowId))

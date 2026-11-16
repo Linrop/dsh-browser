@@ -21,6 +21,7 @@ import type { ToolErrorCode } from '@yuxianglin/dsh-bridge-browser/src/protocol.
 import { installInstrument, type InstrumentEntry } from '../content/instrument.ts'
 import {
   clipFromRegion,
+  planLiveStill,
   planScreenshot,
   type ScreenshotPlan,
   type ScreenshotViewport,
@@ -136,11 +137,6 @@ const attachGenerations = new Map<number, number>()
 /** Tabs where the user dismissed the debugging infobar for this worker lifetime. */
 const userDeclinedTabs = new Set<number>()
 /**
- * Tabs whose debugger must stay attached because a live-view screencast is
- * running: the idle detach timer would otherwise end the stream after a quiet
- * minute.
- */
-/**
  * Attachment hold count per tab. The automation and the live view each retain
  * the one shared `chrome.debugger` session; the idle timer may detach only when
  * every holder has released it.
@@ -184,6 +180,20 @@ export function setScreencastFrameSink(
 
 /** Frame consumer installed by {@link setScreencastFrameSink}. */
 let screencastSink: ((tabId: number, params: Record<string, unknown>) => void) | undefined
+
+/**
+ * Install or clear the one consumer of `Page.screencastVisibilityChanged`.
+ *
+ * Chrome sends the event for a tab with a running screencast when its page is
+ * hidden or shown, and once when the screencast starts.
+ * @param sink - receiver for a visibility report, or undefined to detach it.
+ */
+export function setScreencastVisibilitySink(sink: ((tabId: number, visible: boolean) => void) | undefined): void {
+  screencastVisibilitySink = sink
+}
+
+/** Visibility consumer installed by {@link setScreencastVisibilitySink}. */
+let screencastVisibilitySink: ((tabId: number, visible: boolean) => void) | undefined
 
 /**
  * Install or clear the consumer of debugger detach notifications.
@@ -1175,6 +1185,10 @@ export function handleDebuggerEvent(tabId: number, method: string, params: Recor
   switch (method) {
     case 'Page.screencastFrame': {
       screencastSink?.(tabId, params)
+      return
+    }
+    case 'Page.screencastVisibilityChanged': {
+      screencastVisibilitySink?.(tabId, params.visible === true)
       return
     }
     case 'Runtime.consoleAPICalled': {
@@ -2482,7 +2496,7 @@ export async function captureVisibleTabScreenshot(
   }
 }
 
-// ---- Live view (Page domain screencast) ----
+// ---- Live view (Page domain screencast and stills) ----
 
 /** Parameters for one `Page.startScreencast` call. */
 export interface ScreencastOptions {
@@ -2514,6 +2528,57 @@ export async function startScreencast(tabId: number, options: ScreencastOptions)
   clearIdleDetach(tabId)
 }
 
+/** One live-view still with its encoded size. */
+export interface LiveStill {
+  /** base64 JPEG payload without a `data:` prefix. */
+  data: string
+  width: number
+  height: number
+}
+
+/**
+ * Attach for live-view stills and hold the shared attachment.
+ *
+ * The hold suspends the idle detach timer exactly as a running screencast
+ * does; {@link releaseAttachment} ends it.
+ * @param tabId - target tab.
+ */
+export async function startLiveStills(tabId: number): Promise<void> {
+  await ensureAttached(tabId)
+  await ensureDomain(tabId, 'Page')
+  // Enabled here so a still's page measurement is a single command.
+  await ensureDomain(tabId, 'Runtime')
+  retainAttachment(tabId)
+}
+
+/** Live stills use only the attachment their hold keeps; they never attach. */
+function requireHeldSession(tabId: number): void {
+  if (!sessions.has(tabId) || (attachmentHolds.get(tabId) ?? 0) === 0) {
+    throw new DebuggerUnavailableError('The live view no longer holds the debugger for this tab.')
+  }
+}
+
+/**
+ * Capture one live-view still of a tab without activating or focusing it.
+ *
+ * Rejects once the tab is detached or the hold from {@link startLiveStills}
+ * is gone, instead of attaching again.
+ * @param tabId - target tab; it may be hidden.
+ * @param options - JPEG quality and the frame size cap.
+ * @returns the JPEG and its encoded size.
+ */
+export async function captureLiveStill(tabId: number, options: ScreencastOptions): Promise<LiveStill> {
+  requireHeldSession(tabId)
+  const metrics = await readViewportMetrics(tabId)
+  requireHeldSession(tabId)
+  const plan = planLiveStill(screenshotViewport(metrics), options)
+  const data = await captureWithParams(tabId, plan.params)
+  if (data === '') {
+    throw new DebuggerUnavailableError('The browser debugger returned an empty screenshot.')
+  }
+  return { data, width: plan.width, height: plan.height }
+}
+
 /**
  * Retain the shared attachment for a non-screencast consumer (for example an
  * automation run that must outlive an idle timer).
@@ -2526,20 +2591,21 @@ export function retainAttachment(tabId: number): void {
 
 /**
  * Release one retained hold and let the idle timer decide about detaching.
+ *
+ * A tab that is no longer attached gets no timer.
  * @param tabId - target tab.
  */
 export function releaseAttachment(tabId: number): void {
   const holds = Math.max(0, (attachmentHolds.get(tabId) ?? 0) - 1)
   if (holds === 0) attachmentHolds.delete(tabId)
   else attachmentHolds.set(tabId, holds)
-  if (holds === 0) scheduleIdleDetach(tabId)
+  if (holds === 0 && sessions.has(tabId)) scheduleIdleDetach(tabId)
 }
 
 /**
  * Stop the screencast for one tab and restore the idle detach timer.
  *
- * A tab that is not attached is already stopped; the timer reset still runs so
- * the debugger is released on the normal schedule.
+ * A tab that is not attached is already stopped and gets no timer.
  * @param tabId - target tab.
  */
 export async function stopScreencast(tabId: number): Promise<void> {
@@ -2554,7 +2620,7 @@ export async function stopScreencast(tabId: number): Promise<void> {
       // The target may already be gone; releasing the hold is what matters.
     }
   }
-  if (wasHeld) scheduleIdleDetach(tabId)
+  if (wasHeld && sessions.has(tabId)) scheduleIdleDetach(tabId)
 }
 
 /**

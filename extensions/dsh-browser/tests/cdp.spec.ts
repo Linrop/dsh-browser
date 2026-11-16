@@ -12,6 +12,7 @@ import {
   MAX_SCREENSHOT_BASE64,
   NativeDragUnavailableError,
   ScreenshotTooLargeError,
+  captureLiveStill,
   captureScreenshot,
   captureVisibleTabScreenshot,
   clickPointer,
@@ -19,7 +20,10 @@ import {
   dragPointer,
   ensureAttached,
   releaseAttachment,
+  releaseTab,
   retainAttachment,
+  setScreencastVisibilitySink,
+  startLiveStills,
   startScreencast,
   stopScreencast,
   modifierMask,
@@ -1196,6 +1200,96 @@ describe('shared attachment hold count', () => {
     await vi.advanceTimersByTimeAsync(IDLE_DETACH_MS)
     expect(debuggerApi.detach).toHaveBeenCalled()
     vi.useRealTimers()
+  })
+
+  it('keeps the session while live-view stills are polled and releases it afterwards', async () => {
+    vi.useFakeTimers()
+    const id = tabId()
+    sendCommandBehavior = async (method) => {
+      if (method === 'Runtime.evaluate') {
+        return { result: { value: JSON.stringify({ viewportWidth: 2560, viewportHeight: 800, scrollX: 5, scrollY: 6, dpr: 1 }) } }
+      }
+      if (method === 'Page.captureScreenshot') return { data: 'QUJD' }
+      return {}
+    }
+    await startLiveStills(id)
+    const still = await captureLiveStill(id, { quality: 40, maxWidth: 1280, maxHeight: 800 })
+    expect(still).toEqual({ data: 'QUJD', width: 1280, height: 400 })
+    // A capture is a command like any other; it must not re-arm the idle detach under the hold.
+    await vi.advanceTimersByTimeAsync(IDLE_DETACH_MS)
+    expect(debuggerApi.detach).not.toHaveBeenCalled()
+    const methods = debuggerApi.sendCommand.mock.calls.map(([, method]) => method)
+    expect(methods).not.toContain('Page.bringToFront')
+    expect(methods).not.toContain('Page.startScreencast')
+    const capture = debuggerApi.sendCommand.mock.calls.find(([, method]) => method === 'Page.captureScreenshot')
+    expect(capture?.[2]).toEqual({
+      format: 'jpeg',
+      quality: 40,
+      fromSurface: true,
+      captureBeyondViewport: false,
+      clip: { x: 5, y: 6, width: 2560, height: 800, scale: 0.5 },
+    })
+    releaseAttachment(id)
+    await vi.advanceTimersByTimeAsync(IDLE_DETACH_MS)
+    expect(debuggerApi.detach).toHaveBeenCalled()
+    vi.useRealTimers()
+  })
+
+  it('rejects a still whose tab was released mid-capture instead of attaching again', async () => {
+    const id = tabId()
+    let answerEvaluate!: (value: object) => void
+    sendCommandBehavior = async (method) => {
+      if (method === 'Runtime.evaluate') return await new Promise<object>((resolve) => { answerEvaluate = resolve })
+      if (method === 'Page.captureScreenshot') return { data: 'QUJD' }
+      return {}
+    }
+    await startLiveStills(id)
+    const still = captureLiveStill(id, { quality: 40, maxWidth: 1280, maxHeight: 800 })
+    await vi.waitFor(() => { expect(answerEvaluate).toBeTypeOf('function') })
+    releaseTab(id)
+    answerEvaluate({ result: { value: JSON.stringify({ viewportWidth: 800, viewportHeight: 600, scrollX: 0, scrollY: 0, dpr: 1 }) } })
+    await expect(still).rejects.toBeInstanceOf(DebuggerUnavailableError)
+    expect(debuggerApi.attach).toHaveBeenCalledTimes(1)
+    expect(debuggerApi.sendCommand.mock.calls.map(([, method]) => method)).not.toContain('Page.captureScreenshot')
+  })
+
+  it('rejects a still for a tab the live view does not hold, without attaching', async () => {
+    const id = tabId()
+    await expect(captureLiveStill(id, { quality: 40, maxWidth: 1280, maxHeight: 800 })).rejects.toBeInstanceOf(DebuggerUnavailableError)
+    await ensureAttached(id)
+    debuggerApi.sendCommand.mockClear()
+    await expect(captureLiveStill(id, { quality: 40, maxWidth: 1280, maxHeight: 800 })).rejects.toBeInstanceOf(DebuggerUnavailableError)
+    expect(debuggerApi.sendCommand).not.toHaveBeenCalled()
+  })
+
+  it('arms no idle detach when a hold is released after the tab was already detached', async () => {
+    vi.useFakeTimers()
+    const polled = tabId()
+    await startLiveStills(polled)
+    forgetTab(polled)
+    await vi.advanceTimersByTimeAsync(0)
+    releaseAttachment(polled)
+    expect(vi.getTimerCount()).toBe(0)
+    const streamed = tabId()
+    await startScreencast(streamed, { quality: 40, maxWidth: 1280, maxHeight: 800 })
+    forgetTab(streamed)
+    await vi.advanceTimersByTimeAsync(0)
+    await stopScreencast(streamed)
+    expect(vi.getTimerCount()).toBe(0)
+    debuggerApi.detach.mockClear()
+    await vi.advanceTimersByTimeAsync(IDLE_DETACH_MS)
+    expect(debuggerApi.detach).not.toHaveBeenCalled()
+    vi.useRealTimers()
+  })
+
+  it('forwards the screencast visibility Chrome reports to its sink', () => {
+    const reports: Array<[number, boolean]> = []
+    setScreencastVisibilitySink((reportedTab, visible) => { reports.push([reportedTab, visible]) })
+    handleDebuggerEvent(7, 'Page.screencastVisibilityChanged', { visible: false })
+    handleDebuggerEvent(7, 'Page.screencastVisibilityChanged', { visible: true })
+    setScreencastVisibilitySink(undefined)
+    handleDebuggerEvent(7, 'Page.screencastVisibilityChanged', { visible: false })
+    expect(reports).toEqual([[7, false], [7, true]])
   })
 })
 })

@@ -4,6 +4,7 @@ import {
   ScreenshotPlanError,
   SCREENSHOT_MAX_OUTPUT_PIXELS,
   SCREENSHOT_MAX_SIDE,
+  planLiveStill,
   planScreenshot,
   type ScreenshotViewport,
 } from '../src/background/screenshot-plan.ts'
@@ -100,5 +101,47 @@ describe('screenshot planning', () => {
     expect(plan.params.clip).toEqual({ x: 10, y: 20, width: 1024, height: 768, scale: 2 })
     expect(plan.width).toBe(4096)
     expect(plan.height).toBe(3072)
+  })
+})
+
+describe('live still plan', () => {
+  const limits = { quality: 40, maxWidth: 1280, maxHeight: 800 }
+
+  it('captures a viewport that already fits at scale 1 from the scroll offset', () => {
+    const plan = planLiveStill({ width: 1024, height: 768, dpr: 1, scrollX: 10, scrollY: 20 }, limits)
+    expect(plan.params).toEqual({
+      format: 'jpeg',
+      quality: 40,
+      fromSurface: true,
+      captureBeyondViewport: false,
+      clip: { x: 10, y: 20, width: 1024, height: 768, scale: 1 },
+    })
+    expect(plan).toMatchObject({ width: 1024, height: 768, scale: 1 })
+  })
+
+  it('shrinks by the tighter of the two limits and keeps the aspect ratio', () => {
+    const wide = planLiveStill({ width: 2560, height: 800, dpr: 1, scrollX: 0, scrollY: 0 }, limits)
+    expect(wide).toMatchObject({ width: 1280, height: 400, scale: 0.5 })
+    const tall = planLiveStill({ width: 1000, height: 2000, dpr: 1, scrollX: 0, scrollY: 0 }, limits)
+    expect(tall).toMatchObject({ width: 400, height: 800, scale: 0.4 })
+  })
+
+  it('counts the device pixel ratio toward the encoded size', () => {
+    const plan = planLiveStill({ width: 1280, height: 800, dpr: 2, scrollX: 0, scrollY: 0 }, limits)
+    expect(plan).toMatchObject({ width: 1280, height: 800, scale: 0.5 })
+    expect((plan.params.clip as { width: number }).width).toBe(1280)
+  })
+
+  it('never enlarges a small viewport or exceeds either limit', () => {
+    const small = planLiveStill({ width: 320, height: 200, dpr: 1, scrollX: 0, scrollY: 0 }, limits)
+    expect(small).toMatchObject({ width: 320, height: 200, scale: 1 })
+    for (const [width, height, dpr] of [[1919, 1079, 1.25], [3840, 2160, 1.5], [777, 1333, 3], [0, 0, 0]] as const) {
+      const plan = planLiveStill({ width, height, dpr, scrollX: 0, scrollY: 0 }, limits)
+      expect(plan.scale).toBeLessThanOrEqual(1)
+      expect(plan.width).toBeGreaterThanOrEqual(1)
+      expect(plan.height).toBeGreaterThanOrEqual(1)
+      expect(plan.width).toBeLessThanOrEqual(1280)
+      expect(plan.height).toBeLessThanOrEqual(800)
+    }
   })
 })

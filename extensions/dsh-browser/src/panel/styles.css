@@ -3303,6 +3303,13 @@ textarea:focus-visible {
   font-weight: 640;
 }
 
+.live-view-status {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .live-view-frame {
   display: block;
   width: 100%;
